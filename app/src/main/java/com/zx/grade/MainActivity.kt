@@ -25,7 +25,15 @@ import com.google.zxing.BinaryBitmap
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
+import android.graphics.Paint as AndroidPaint
+import android.graphics.RectF as AndroidRectF
+import android.graphics.Typeface
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -627,21 +635,132 @@ private fun decodePresetPayload(raw: String): Pair<String, EditState>? {
     }
 }
 
-private fun generateQrBitmap(content: String, sizePx: Int = 560): Bitmap? {
+private fun generateQrBitmap(
+    content: String,
+    sizePx: Int = 560,
+    presetName: String = "",
+    brandLogo: Bitmap? = null
+): Bitmap? {
     return try {
-        val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx)
+        val hintsH = mapOf(
+            EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.H,
+            EncodeHintType.MARGIN to 2
+        )
+        val hintsM = mapOf(
+            EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
+            EncodeHintType.MARGIN to 2
+        )
+        var usedHighEcc = true
+        val matrix = try {
+            QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hintsH)
+        } catch (_: Exception) {
+            usedHighEcc = false
+            QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hintsM)
+        }
+
         val w = matrix.width
         val h = matrix.height
-        val pixels = IntArray(w * h)
+        val qrPixels = IntArray(w * h)
         for (y in 0 until h) {
             val row = y * w
             for (x in 0 until w) {
-                pixels[row + x] = if (matrix.get(x, y)) AndroidColor.BLACK else AndroidColor.WHITE
+                qrPixels[row + x] = if (matrix.get(x, y)) AndroidColor.rgb(18, 18, 20) else AndroidColor.WHITE
             }
         }
-        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
-            setPixels(pixels, 0, w, 0, 0, w, h)
+        val qrOnly = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(qrPixels, 0, w, 0, 0, w, h)
         }
+
+        // Compose branded white card with quiet zone + subtle center ZX logo + footer
+        val pad = 42
+        val headerH = 20
+        val footerH = 112
+        val cardW = w + pad * 2
+        val cardH = h + pad + headerH + footerH
+        val card = Bitmap.createBitmap(cardW, cardH, Bitmap.Config.ARGB_8888)
+        val c = android.graphics.Canvas(card)
+        c.drawColor(AndroidColor.WHITE)
+
+        val qrTop = pad
+        c.drawBitmap(qrOnly, pad.toFloat(), qrTop.toFloat(), null)
+        qrOnly.recycle()
+
+        // Center ZX logo badge (only when High ECC succeeded so QR stays super reliable!)
+        if (usedHighEcc) {
+            val badgeSize = (w * 0.16f).coerceIn(56f, 96f)
+            val cx = cardW / 2f
+            val cy = qrTop + h / 2f
+            val half = badgeSize / 2f
+            val whitePad = 8f
+
+            val bgPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply { color = AndroidColor.WHITE }
+            c.drawRoundRect(
+                AndroidRectF(cx - half - whitePad, cy - half - whitePad, cx + half + whitePad, cy + half + whitePad),
+                16f, 16f, bgPaint
+            )
+            val darkPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply { color = AndroidColor.rgb(18, 18, 20) }
+            c.drawRoundRect(
+                AndroidRectF(cx - half, cy - half, cx + half, cy + half),
+                12f, 12f, darkPaint
+            )
+            if (brandLogo != null && !brandLogo.isRecycled) {
+                val logoPad = badgeSize * 0.20f
+                val lw = brandLogo.width.toFloat()
+                val lh = brandLogo.height.toFloat()
+                val sc = min((badgeSize - logoPad * 2f) / lw, (badgeSize - logoPad * 2f) / lh)
+                val dw = lw * sc
+                val dh = lh * sc
+                c.drawBitmap(brandLogo, null, AndroidRectF(cx - dw / 2f, cy - dh / 2f, cx + dw / 2f, cy + dh / 2f), null)
+            } else {
+                val zxPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+                    color = AndroidColor.WHITE
+                    textSize = badgeSize * 0.44f
+                    typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
+                    textAlign = AndroidPaint.Align.CENTER
+                }
+                c.drawText("ZX", cx, cy + badgeSize * 0.14f, zxPaint)
+            }
+        }
+
+        // Divider + brand footer
+        val linePaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.rgb(225, 225, 232)
+            strokeWidth = 2f
+        }
+        val footerTop = qrTop + h + 18f
+        c.drawLine(pad.toFloat(), footerTop, (cardW - pad).toFloat(), footerTop, linePaint)
+
+        // Small crimson brand accent bar
+        val accentPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.rgb(179, 30, 45)
+        }
+        c.drawRect(pad.toFloat(), footerTop + 26f, pad + 30f, footerTop + 32f, accentPaint)
+
+        val brandPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.rgb(18, 18, 20)
+            textSize = 26f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            letterSpacing = 0.08f
+        }
+        c.drawText("ZX GRADE", pad + 42f, footerTop + 38f, brandPaint)
+
+        val nameLabel = if (presetName.isNotBlank()) presetName.take(28) else "Preset"
+        val subPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.rgb(110, 110, 122)
+            textSize = 22f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        }
+        c.drawText(nameLabel, pad.toFloat(), footerTop + 74f, subPaint)
+
+        val tagPaint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+            color = AndroidColor.rgb(140, 140, 152)
+            textSize = 18f
+            typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+            textAlign = AndroidPaint.Align.RIGHT
+        }
+        c.drawText("PRESET QR", (cardW - pad).toFloat(), footerTop + 36f, tagPaint)
+
+        card
     } catch (_: Exception) { null }
 }
 
@@ -1851,6 +1970,7 @@ fun ZxGradeApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    var showSplash by remember { mutableStateOf(true) }
     var vaultPhotos by remember { mutableStateOf(listVaultPhotos(context)) }
     var activeVaultPhoto by remember { mutableStateOf<VaultPhoto?>(null) }
     var photoToDelete by remember { mutableStateOf<VaultPhoto?>(null) }
@@ -3489,7 +3609,8 @@ fun ZxGradeApp() {
         if (qrPresetToShare != null) {
             val targetPreset = qrPresetToShare!!
             val payload = remember(targetPreset.id) { encodePresetPayload(targetPreset) }
-            val qrBmp = remember(payload) { generateQrBitmap(payload, 560) }
+            val brandLogoBmp = remember { BitmapFactory.decodeResource(context.resources, R.drawable.zx_logo) }
+            val qrBmp = remember(payload, targetPreset.name) { generateQrBitmap(payload, 560, targetPreset.name, brandLogoBmp) }
             Dialog(onDismissRequest = { qrPresetToShare = null }) {
                 Column(
                     modifier = Modifier
@@ -3507,16 +3628,17 @@ fun ZxGradeApp() {
                     if (qrBmp != null) {
                         Box(
                             modifier = Modifier
-                                .size(210.dp)
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp)
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(Color.White)
-                                .padding(10.dp),
+                                .background(Color.White),
                             contentAlignment = Alignment.Center
                         ) {
                             Image(
                                 bitmap = qrBmp.asImageBitmap(),
                                 contentDescription = "QR Preset",
-                                modifier = Modifier.fillMaxSize()
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxWidth()
                             )
                         }
                     } else {
@@ -3554,6 +3676,62 @@ fun ZxGradeApp() {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // Minimalist opening splash animation
+        if (showSplash) {
+            val logoAlpha = remember { Animatable(0f) }
+            val logoScale = remember { Animatable(0.88f) }
+            val barFraction = remember { Animatable(0f) }
+            val screenAlpha = remember { Animatable(1f) }
+
+            LaunchedEffect(Unit) {
+                logoAlpha.animateTo(1f, animationSpec = tween(420, easing = FastOutSlowInEasing))
+                logoScale.animateTo(1f, animationSpec = tween(420, easing = FastOutSlowInEasing))
+                barFraction.animateTo(1f, animationSpec = tween(380, easing = FastOutSlowInEasing))
+                kotlinx.coroutines.delay(320)
+                screenAlpha.animateTo(0f, animationSpec = tween(300, easing = FastOutSlowInEasing))
+                showSplash = false
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = screenAlpha.value }
+                    .background(Color(0xFF121214)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.graphicsLayer {
+                        alpha = logoAlpha.value
+                        scaleX = logoScale.value
+                        scaleY = logoScale.value
+                    }
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.zx_logo),
+                        contentDescription = "ZX Grade",
+                        modifier = Modifier.width(86.dp),
+                        contentScale = ContentScale.Fit
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Box(
+                        modifier = Modifier
+                            .width((54 * barFraction.value).dp)
+                            .height(2.dp)
+                            .background(Color(0xFFB31E2D))
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "GRADE",
+                        fontSize = 11.sp,
+                        letterSpacing = 4.sp,
+                        color = TextMuted,
+                        fontWeight = FontWeight.Medium
+                    )
                 }
             }
         }
