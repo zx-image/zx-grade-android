@@ -112,16 +112,16 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-private val BgCanvas = Color(0xFF0B0B0D)
-private val BgSurface = Color(0xFF141418)
-private val BgChip = Color(0xFF1F1F26)
-private val BorderLine = Color(0xFF292931)
-private val BorderActive = Color(0xFF52525E)
-private val TextInk = Color(0xFFF2F2F5)
-private val TextMuted = Color(0xFF9696A2)
-private val AccentCrimson = Color(0xFFB31E2D)
-private val AccentCrimsonSoft = Color(0xFF2B2B33)
-private val AccentGreen = Color(0xFF2F855A)
+private val BgCanvas = Color(0xFF0A0A0C)
+private val BgSurface = Color(0xFF131317)
+private val BgChip = Color(0xFF1C1C22)
+private val BorderLine = Color(0xFF26262E)
+private val BorderActive = Color(0xFF4A4A56)
+private val TextInk = Color(0xFFF0F0F3)
+private val TextMuted = Color(0xFF8E8E9B)
+private val AccentCrimson = Color(0xFFDCDCE2)
+private val AccentCrimsonSoft = Color(0xFF272730)
+private val AccentGreen = Color(0xFF7C8A82)
 
 private enum class EditorTab(val label: String) {
     BASIC("Dasar"),
@@ -138,8 +138,8 @@ private enum class AiTool(val label: String) {
 }
 
 private enum class BokehMode(val label: String) {
-    SUBJECT("Detek Subjek"),
-    RADIAL("Fokus Lingkaran")
+    SUBJECT("AI Bokeh"),
+    RADIAL("Bokeh Lingkar")
 }
 
 private enum class GradeParam(val label: String) {
@@ -503,6 +503,30 @@ private fun deleteVaultPhoto(photo: VaultPhoto) {
     photo.thumbFile.delete()
     photo.metaFile.delete()
     photo.maskFile.delete()
+}
+
+private enum class VaultFilter(val label: String) {
+    ALL("Semua"),
+    EDITED("Diedit"),
+    RAW("Asli")
+}
+
+private fun isVaultPhotoEdited(photo: VaultPhoto): Boolean {
+    return try {
+        if (!photo.metaFile.exists()) return false
+        !EditState.fromJson(photo.metaFile.readText()).isDefault()
+    } catch (_: Exception) { false }
+}
+
+private fun vaultTotalSizeText(photos: List<VaultPhoto>): String {
+    var total = 0L
+    for (p in photos) {
+        if (p.imageFile.exists()) total += p.imageFile.length()
+        if (p.maskFile.exists()) total += p.maskFile.length()
+    }
+    val kb = total / 1024.0
+    return if (kb >= 1024.0) String.format(Locale.US, "%.1f MB", kb / 1024.0)
+    else String.format(Locale.US, "%.0f KB", kb)
 }
 
 private fun formatShortDate(millis: Long): String {
@@ -1553,7 +1577,7 @@ class MainActivity : ComponentActivity() {
                     background = BgCanvas,
                     surface = BgSurface,
                     primary = AccentCrimson,
-                    onPrimary = Color.White,
+                    onPrimary = Color(0xFF0A0A0C),
                     onBackground = TextInk,
                     onSurface = TextInk
                 )
@@ -1626,6 +1650,7 @@ fun ZxGradeApp() {
     var vaultPhotos by remember { mutableStateOf(listVaultPhotos(context)) }
     var activeVaultPhoto by remember { mutableStateOf<VaultPhoto?>(null) }
     var photoToDelete by remember { mutableStateOf<VaultPhoto?>(null) }
+    var activeVaultFilter by remember { mutableStateOf(VaultFilter.ALL) }
 
     var fullBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var undoBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -1840,7 +1865,7 @@ fun ZxGradeApp() {
                         colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) {
-                        Text("+ Impor", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text("+ Impor", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A0A0C))
                     }
                 } else {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1871,7 +1896,7 @@ fun ZxGradeApp() {
                             colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp)
                         ) {
-                            Text("Ekspor", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            Text("Ekspor", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A0A0C))
                         }
                     }
                 }
@@ -1922,17 +1947,75 @@ fun ZxGradeApp() {
                                 colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
                                 contentPadding = PaddingValues(horizontal = 24.dp, vertical = 12.dp)
                             ) {
-                                Text("Impor dari Galeri", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Impor dari Galeri", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A0A0C))
                             }
                         }
                     } else {
+                        val editedMap = remember(vaultPhotos) {
+                            vaultPhotos.associate { it.id to isVaultPhotoEdited(it) }
+                        }
+                        val editedCount = editedMap.values.count { it }
+                        val totalSizeLabel = remember(vaultPhotos) { vaultTotalSizeText(vaultPhotos) }
+                        val filteredPhotos = remember(vaultPhotos, activeVaultFilter, editedMap) {
+                            when (activeVaultFilter) {
+                                VaultFilter.ALL -> vaultPhotos
+                                VaultFilter.EDITED -> vaultPhotos.filter { editedMap[it.id] == true }
+                                VaultFilter.RAW -> vaultPhotos.filter { editedMap[it.id] != true }
+                            }
+                        }
+
+                        // Compact catalog stats strip
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 12.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(BgChip)
+                                .border(1.dp, BorderLine, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column {
+                                Text("${vaultPhotos.size}", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextInk)
+                                Text("Total Foto", fontSize = 10.sp, color = TextMuted)
+                            }
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text("$editedCount", fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextInk)
+                                Text("Sudah Diedit", fontSize = 10.sp, color = TextMuted)
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(totalSizeLabel, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = TextInk)
+                                Text("Penyimpanan", fontSize = 10.sp, color = TextMuted)
+                            }
+                        }
+
+                        // Filter pills
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("Koleksi (${vaultPhotos.size})", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = TextInk)
-                            Text("Tahan foto untuk hapus", fontSize = 11.sp, color = TextMuted)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                VaultFilter.values().forEach { f ->
+                                    val selected = f == activeVaultFilter
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(if (selected) Color(0xFF2D2D36) else Color.Transparent)
+                                            .border(1.dp, if (selected) BorderActive else BorderLine, RoundedCornerShape(8.dp))
+                                            .clickable { activeVaultFilter = f }
+                                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                                    ) {
+                                        Text(
+                                            text = f.label,
+                                            fontSize = 11.sp,
+                                            color = if (selected) TextInk else TextMuted,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                        )
+                                    }
+                                }
+                            }
+                            Text("Tahan: hapus", fontSize = 10.sp, color = TextMuted)
                         }
 
                         LazyVerticalGrid(
@@ -1941,7 +2024,8 @@ fun ZxGradeApp() {
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
-                            items(vaultPhotos, key = { it.id }) { vp ->
+                            items(filteredPhotos, key = { it.id }) { vp ->
+                                val isEdited = editedMap[vp.id] == true
                                 val thumbBmp = remember(vp.id, vp.createdAt) {
                                     if (vp.thumbFile.exists()) BitmapFactory.decodeFile(vp.thumbFile.absolutePath)
                                     else BitmapFactory.decodeFile(vp.imageFile.absolutePath)
@@ -1965,20 +2049,50 @@ fun ZxGradeApp() {
                                             modifier = Modifier.fillMaxSize()
                                         )
                                     }
+                                    if (isEdited) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(5.dp)
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(Color.Black.copy(alpha = 0.62f))
+                                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("Edit", fontSize = 8.sp, color = TextInk, fontWeight = FontWeight.Medium)
+                                        }
+                                    }
                                     Box(
                                         modifier = Modifier
                                             .align(Alignment.BottomStart)
                                             .fillMaxWidth()
                                             .background(Color.Black.copy(alpha = 0.45f))
-                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                            .padding(horizontal = 6.dp, vertical = 3.dp)
                                     ) {
                                         Text(
                                             text = formatShortDate(vp.createdAt),
                                             fontSize = 9.sp,
-                                            color = Color.White,
+                                            color = TextInk,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
+                                    }
+                                }
+                            }
+
+                            // Inline quick-import tile in the grid
+                            item(key = "add_tile") {
+                                Box(
+                                    modifier = Modifier
+                                        .aspectRatio(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(BgChip.copy(alpha = 0.55f))
+                                        .border(1.dp, BorderLine, RoundedCornerShape(10.dp))
+                                        .clickable { openGallery() },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Text("+", fontSize = 22.sp, color = TextMuted, fontWeight = FontWeight.Light)
+                                        Text("Impor", fontSize = 10.sp, color = TextMuted)
                                     }
                                 }
                             }
@@ -2059,8 +2173,8 @@ fun ZxGradeApp() {
                                 val cx = fit.left + editState.bokehX * fit.width
                                 val cy = fit.top + editState.bokehY * fit.height
                                 val rPx = (editState.bokehRadius / 100f) * min(fit.width, fit.height)
-                                drawCircle(color = Color.White.copy(alpha = 0.45f), radius = rPx, center = Offset(cx, cy), style = Stroke(width = (1.5.dp.toPx() / zoomScale)))
-                                drawCircle(color = Color.White, radius = (4.dp.toPx() / zoomScale), center = Offset(cx, cy))
+                                drawCircle(color = TextInk.copy(alpha = 0.45f), radius = rPx, center = Offset(cx, cy), style = Stroke(width = (1.5.dp.toPx() / zoomScale)))
+                                drawCircle(color = TextInk, radius = (4.dp.toPx() / zoomScale), center = Offset(cx, cy))
                             }
                         }
 
@@ -2071,7 +2185,7 @@ fun ZxGradeApp() {
                                 val brushPx = brushSizeNorm * minD
                                 for ((pt, rNorm) in eraseMaskPoints) {
                                     drawCircle(
-                                        color = AccentCrimson.copy(alpha = 0.42f),
+                                        color = Color(0xFFD94A4A).copy(alpha = 0.45f),
                                         radius = rNorm * minD,
                                         center = Offset(fit.left + pt.x * fit.width, fit.top + pt.y * fit.height)
                                     )
@@ -2080,7 +2194,7 @@ fun ZxGradeApp() {
                                 val cursor = activeBrushCursor
                                 if (cursor != null) {
                                     drawCircle(
-                                        color = Color.White.copy(alpha = 0.85f),
+                                        color = TextInk.copy(alpha = 0.85f),
                                         radius = brushPx,
                                         center = cursor,
                                         style = Stroke(width = (1.5.dp.toPx() / zoomScale))
@@ -2620,7 +2734,7 @@ fun ZxGradeApp() {
                                                                 onError = { err ->
                                                                     isSegmenting = false
                                                                     editState = editState.copy(bokehMode = BokehMode.RADIAL)
-                                                                    bannerState = ExportBannerState("Detek subjek gagal", err, isError = true)
+                                                                    bannerState = ExportBannerState("AI Bokeh gagal", err, isError = true)
                                                                 }
                                                             )
                                                         }
@@ -2669,7 +2783,7 @@ fun ZxGradeApp() {
                                                     },
                                                     onError = { err ->
                                                         isSegmenting = false
-                                                        bannerState = ExportBannerState("Detek subjek gagal", err, isError = true)
+                                                        bannerState = ExportBannerState("AI Bokeh gagal", err, isError = true)
                                                     }
                                                 )
                                             }
@@ -2785,7 +2899,7 @@ fun ZxGradeApp() {
                                         colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
                                         modifier = Modifier.weight(1f)
                                     ) {
-                                        Text("Terapkan", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                        Text("Terapkan", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A0A0C))
                                     }
                                 }
                             }
@@ -2839,7 +2953,7 @@ fun ZxGradeApp() {
                             photoToDelete = null
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson)
-                    ) { Text("Hapus") }
+                    ) { Text("Hapus", color = Color(0xFF0A0A0C)) }
                 },
                 dismissButton = {
                     TextButton(onClick = { photoToDelete = null }) { Text("Batal", color = TextInk) }
@@ -2936,7 +3050,7 @@ fun ZxGradeApp() {
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
                             modifier = Modifier.weight(1f)
-                        ) { Text("Ekspor", fontSize = 13.sp, fontWeight = FontWeight.Medium) }
+                        ) { Text("Ekspor", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A0A0C)) }
                     }
                 }
             }
