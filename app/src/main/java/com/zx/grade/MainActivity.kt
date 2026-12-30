@@ -1786,8 +1786,9 @@ private fun applyFullPipeline(source: Bitmap, state: EditState, subjectMask: Bit
     val needBokeh = state.bokehStrength > 1f
     val needHsl = state.hsl.values.any { it.isModified() }
     val needWheel = state.shadowWheel.isModified() || state.midtoneWheel.isModified() || state.highlightWheel.isModified()
+    val needMaskLayer = subjectMask != null && !subjectMask.isRecycled && (state.subjectMaskEdit.isModified() || state.backgroundMaskEdit.isModified())
     val needSharpen = state.sharpen > 0.5f
-    if (!needBokeh && !needHsl && !needWheel && !needSharpen) return out
+    if (!needBokeh && !needHsl && !needWheel && !needMaskLayer && !needSharpen) return out
 
     val pixels = IntArray(w * h)
     out.getPixels(pixels, 0, w, 0, 0, w, h)
@@ -1894,6 +1895,78 @@ private fun applyFullPipeline(source: Bitmap, state: EditState, subjectMask: Bit
                 b = (b + shDelta[2] * wSh + mdDelta[2] * wMid + hlDelta[2] * wHl + lumAdd).roundToInt().coerceIn(0, 255)
             }
             pixels[i] = a or (r shl 16) or (g shl 8) or b
+        }
+    }
+
+    if (needMaskLayer) {
+        val sm = if (subjectMask!!.width == w && subjectMask.height == h) subjectMask
+                 else Bitmap.createScaledBitmap(subjectMask, w, h, true)
+        val maskPixels = IntArray(w * h)
+        sm.getPixels(maskPixels, 0, w, 0, 0, w, h)
+        if (sm !== subjectMask) sm.recycle()
+
+        val sSubj = state.subjectMaskEdit
+        val sBg = state.backgroundMaskEdit
+        val hasSubj = sSubj.isModified()
+        val hasBg = sBg.isModified()
+        val sExp = Math.pow(2.0, (sSubj.exposure / 100f) * 1.6).toFloat()
+        val bExp = Math.pow(2.0, (sBg.exposure / 100f) * 1.6).toFloat()
+
+        for (i in pixels.indices) {
+            val mSubj = (((maskPixels[i] shr 16) and 0xFF) / 255f).coerceIn(0f, 1f)
+            val mBg = 1f - mSubj
+            val p = pixels[i]
+            val a = p and 0xFF000000.toInt()
+            var r = ((p shr 16) and 0xFF) / 255f
+            var g = ((p shr 8) and 0xFF) / 255f
+            var b = (p and 0xFF) / 255f
+
+            if (hasSubj && mSubj > 0.005f) {
+                var sr = r * sExp
+                var sg = g * sExp
+                var sb = b * sExp
+                val sc = 1f + (sSubj.contrast / 100f) * 0.75f
+                sr = (sr - 0.5f) * sc + 0.5f
+                sg = (sg - 0.5f) * sc + 0.5f
+                sb = (sb - 0.5f) * sc + 0.5f
+                val lum = 0.299f * sr + 0.587f * sg + 0.114f * sb
+                val sat = 1f + (sSubj.saturation / 100f)
+                sr = lum + (sr - lum) * sat
+                sg = lum + (sg - lum) * sat
+                sb = lum + (sb - lum) * sat
+                val wm = sSubj.warmth / 100f * 0.12f
+                sr = (sr + wm).coerceIn(0f, 1f)
+                sb = (sb - wm).coerceIn(0f, 1f)
+                sg = sg.coerceIn(0f, 1f)
+                r = r + (sr - r) * mSubj
+                g = g + (sg - g) * mSubj
+                b = b + (sb - b) * mSubj
+            }
+            if (hasBg && mBg > 0.005f) {
+                var br = r * bExp
+                var bg = g * bExp
+                var bb = b * bExp
+                val bc = 1f + (sBg.contrast / 100f) * 0.75f
+                br = (br - 0.5f) * bc + 0.5f
+                bg = (bg - 0.5f) * bc + 0.5f
+                bb = (bb - 0.5f) * bc + 0.5f
+                val lum = 0.299f * br + 0.587f * bg + 0.114f * bb
+                val sat = 1f + (sBg.saturation / 100f)
+                br = lum + (br - lum) * sat
+                bg = lum + (bg - lum) * sat
+                bb = lum + (bb - lum) * sat
+                val wm = sBg.warmth / 100f * 0.12f
+                br = (br + wm).coerceIn(0f, 1f)
+                bb = (bb - wm).coerceIn(0f, 1f)
+                bg = bg.coerceIn(0f, 1f)
+                r = r + (br - r) * mBg
+                g = g + (bg - g) * mBg
+                b = b + (bb - b) * mBg
+            }
+            pixels[i] = a or
+                ((r * 255f).roundToInt().coerceIn(0, 255) shl 16) or
+                ((g * 255f).roundToInt().coerceIn(0, 255) shl 8) or
+                (b * 255f).roundToInt().coerceIn(0, 255)
         }
     }
 
@@ -4172,6 +4245,7 @@ private fun ZxManualCameraScreen(
     var manualFocus by remember { mutableStateOf(false) }
     var focusNorm by remember { mutableStateOf(0.5f) }
     var wbPreset by remember { mutableStateOf(CamWbPreset.AUTO) }
+    var zoomRatio by remember { mutableStateOf(1.0f) }
     var activeControl by remember { mutableStateOf("ISO") }
     var isCapturing by remember { mutableStateOf(false) }
     var statusText by remember { mutableStateOf("") }
@@ -4208,6 +4282,23 @@ private fun ZxManualCameraScreen(
 
     fun applyRequestParams(builder: CaptureRequest.Builder) {
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+        val z = zoomRatio.coerceAtLeast(1.0f)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, z)
+        } else {
+            val activeArray = characteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            if (activeArray != null) {
+                val cw = (activeArray.width() / z).roundToInt().coerceAtLeast(1)
+                val ch = (activeArray.height() / z).roundToInt().coerceAtLeast(1)
+                val cx = activeArray.centerX()
+                val cy = activeArray.centerY()
+                builder.set(
+                    CaptureRequest.SCALER_CROP_REGION,
+                    android.graphics.Rect(cx - cw / 2, cy - ch / 2, cx + cw / 2, cy + ch / 2)
+                )
+            }
+        }
+
         val manualK = wbPreset.kelvin
         if (manualK == null) {
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
@@ -4355,7 +4446,7 @@ private fun ZxManualCameraScreen(
         isoRange?.let { isoValue = (200).coerceIn(it.lower, it.upper).toFloat() }
     }
 
-    LaunchedEffect(manualAe, isoValue, shutterIdx, evStep, manualFocus, focusNorm, wbPreset) {
+    LaunchedEffect(manualAe, isoValue, shutterIdx, evStep, manualFocus, focusNorm, wbPreset, zoomRatio) {
         updatePreview()
     }
 
@@ -4686,6 +4777,48 @@ private fun ZxManualCameraScreen(
                                     .padding(horizontal = 10.dp, vertical = 5.dp)
                             )
                         }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "ZOOM ${String.format(java.util.Locale.US, "%.1fx", zoomRatio)}",
+                            fontSize = 10.sp,
+                            color = TextMuted,
+                            modifier = Modifier.width(64.dp)
+                        )
+                        listOf(1f, 2f, 3f, 5f).forEach { zPreset ->
+                            val active = kotlin.math.abs(zoomRatio - zPreset) < 0.15f
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (active) AccentCrimson else BgChip)
+                                    .border(1.dp, if (active) AccentCrimson else BorderLine, RoundedCornerShape(6.dp))
+                                    .clickable { zoomRatio = zPreset }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    "${zPreset.toInt()}x",
+                                    fontSize = 10.sp,
+                                    color = if (active) Color(0xFF0A0A0C) else TextInk,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                        Slider(
+                            value = zoomRatio,
+                            onValueChange = { zoomRatio = it },
+                            valueRange = 1f..5f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = AccentCrimson,
+                                activeTrackColor = AccentCrimson,
+                                inactiveTrackColor = BorderLine
+                            ),
+                            modifier = Modifier.weight(1f).height(24.dp)
+                        )
                     }
                 }
             }
