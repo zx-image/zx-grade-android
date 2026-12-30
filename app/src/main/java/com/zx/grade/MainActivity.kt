@@ -4286,7 +4286,10 @@ private fun ZxManualCameraScreen(
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, z)
         } else {
-            val activeArray = characteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            val cid = cameraId
+            val camManager = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
+            val chars = if (cid != null) runCatching { camManager?.getCameraCharacteristics(cid) }.getOrNull() else null
+            val activeArray = chars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
             if (activeArray != null) {
                 val cw = (activeArray.width() / z).roundToInt().coerceAtLeast(1)
                 val ch = (activeArray.height() / z).roundToInt().coerceAtLeast(1)
