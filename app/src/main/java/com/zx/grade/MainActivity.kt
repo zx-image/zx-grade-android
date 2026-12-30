@@ -16,7 +16,29 @@ import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
 import android.os.Build
 import android.os.Bundle
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.pm.PackageManager
+import android.graphics.ImageFormat
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.DngCreator
+import android.hardware.camera2.TotalCaptureResult
+import android.media.ImageReader
 import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Range
+import android.util.Size
+import android.view.Surface
+import android.view.TextureView
+import androidx.core.content.ContextCompat
 import android.util.Base64
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -1971,6 +1993,7 @@ fun ZxGradeApp() {
     val scope = rememberCoroutineScope()
 
     var showSplash by remember { mutableStateOf(true) }
+    var showCamera by remember { mutableStateOf(false) }
     var vaultPhotos by remember { mutableStateOf(listVaultPhotos(context)) }
     var activeVaultPhoto by remember { mutableStateOf<VaultPhoto?>(null) }
     var photoToDelete by remember { mutableStateOf<VaultPhoto?>(null) }
@@ -2139,6 +2162,22 @@ fun ZxGradeApp() {
         picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
     }
 
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            showCamera = true
+        } else {
+            bannerState = ExportBannerState("Izin kamera ditolak", "Aktifkan izin kamera untuk mode manual", isError = true)
+        }
+    }
+
+    val openCamera = {
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (granted) showCamera = true
+        else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
     val qrPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
@@ -2232,13 +2271,22 @@ fun ZxGradeApp() {
                 }
 
                 if (!inEditor) {
-                    Button(
-                        onClick = openGallery,
-                        shape = RoundedCornerShape(9.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Text("+ Impor", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A0A0C))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(
+                            onClick = openCamera,
+                            shape = RoundedCornerShape(9.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text("Kamera", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = TextInk)
+                        }
+                        Button(
+                            onClick = openGallery,
+                            shape = RoundedCornerShape(9.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("+ Impor", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A0A0C))
+                        }
                     }
                 } else {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2421,6 +2469,19 @@ fun ZxGradeApp() {
                                             contentScale = ContentScale.Crop,
                                             modifier = Modifier.fillMaxSize()
                                         )
+                                    }
+                                    val hasDng = remember(vp.id) { File(vp.imageFile.parentFile, "${vp.id}.dng").exists() }
+                                    if (hasDng) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopStart)
+                                                .padding(5.dp)
+                                                .clip(RoundedCornerShape(4.dp))
+                                                .background(Color(0xFFB31E2D).copy(alpha = 0.85f))
+                                                .padding(horizontal = 5.dp, vertical = 2.dp)
+                                        ) {
+                                            Text("DNG", fontSize = 8.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                                        }
                                     }
                                     if (isEdited) {
                                         Box(
@@ -3680,19 +3741,25 @@ fun ZxGradeApp() {
             }
         }
 
-        // Minimalist opening splash animation
+        // Studio opening splash animation (single-stage seamless with Theme.ZXGrade)
         if (showSplash) {
+            val reticleAlpha = remember { Animatable(0f) }
             val logoAlpha = remember { Animatable(0f) }
-            val logoScale = remember { Animatable(0.88f) }
+            val logoScale = remember { Animatable(0.90f) }
+            val logoOffsetY = remember { Animatable(18f) }
             val barFraction = remember { Animatable(0f) }
+            val subAlpha = remember { Animatable(0f) }
             val screenAlpha = remember { Animatable(1f) }
 
             LaunchedEffect(Unit) {
-                logoAlpha.animateTo(1f, animationSpec = tween(420, easing = FastOutSlowInEasing))
-                logoScale.animateTo(1f, animationSpec = tween(420, easing = FastOutSlowInEasing))
-                barFraction.animateTo(1f, animationSpec = tween(380, easing = FastOutSlowInEasing))
-                kotlinx.coroutines.delay(320)
-                screenAlpha.animateTo(0f, animationSpec = tween(300, easing = FastOutSlowInEasing))
+                reticleAlpha.animateTo(1f, animationSpec = tween(280, easing = FastOutSlowInEasing))
+                logoAlpha.animateTo(1f, animationSpec = tween(360, easing = FastOutSlowInEasing))
+                logoScale.animateTo(1f, animationSpec = tween(380, easing = FastOutSlowInEasing))
+                logoOffsetY.animateTo(0f, animationSpec = tween(380, easing = FastOutSlowInEasing))
+                barFraction.animateTo(1f, animationSpec = tween(320, easing = FastOutSlowInEasing))
+                subAlpha.animateTo(1f, animationSpec = tween(260, easing = FastOutSlowInEasing))
+                kotlinx.coroutines.delay(340)
+                screenAlpha.animateTo(0f, animationSpec = tween(280, easing = FastOutSlowInEasing))
                 showSplash = false
             }
 
@@ -3703,37 +3770,86 @@ fun ZxGradeApp() {
                     .background(Color(0xFF121214)),
                 contentAlignment = Alignment.Center
             ) {
+                // Subtle viewfinder focus reticle corners
+                Canvas(
+                    modifier = Modifier
+                        .size(220.dp)
+                        .graphicsLayer { alpha = reticleAlpha.value * 0.42f }
+                ) {
+                    val arm = 22.dp.toPx()
+                    val strokeW = 1.2.dp.toPx()
+                    val c = Color(0xFF8E8E9B)
+                    // Top-left
+                    drawLine(c, Offset(0f, 0f), Offset(arm, 0f), strokeW)
+                    drawLine(c, Offset(0f, 0f), Offset(0f, arm), strokeW)
+                    // Top-right
+                    drawLine(c, Offset(size.width, 0f), Offset(size.width - arm, 0f), strokeW)
+                    drawLine(c, Offset(size.width, 0f), Offset(size.width, arm), strokeW)
+                    // Bottom-left
+                    drawLine(c, Offset(0f, size.height), Offset(arm, size.height), strokeW)
+                    drawLine(c, Offset(0f, size.height), Offset(0f, size.height - arm), strokeW)
+                    // Bottom-right
+                    drawLine(c, Offset(size.width, size.height), Offset(size.width - arm, size.height), strokeW)
+                    drawLine(c, Offset(size.width, size.height), Offset(size.width, size.height - arm), strokeW)
+                    // Subtle center crosshair dot
+                    drawCircle(Color(0xFFB31E2D).copy(alpha = 0.65f), radius = 1.8.dp.toPx(), center = Offset(size.width / 2f, size.height / 2f + 56.dp.toPx()))
+                }
+
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.graphicsLayer {
                         alpha = logoAlpha.value
                         scaleX = logoScale.value
                         scaleY = logoScale.value
+                        translationY = logoOffsetY.value
                     }
                 ) {
                     Image(
                         painter = painterResource(id = R.drawable.zx_logo),
                         contentDescription = "ZX Grade",
-                        modifier = Modifier.width(86.dp),
+                        modifier = Modifier.width(82.dp),
                         contentScale = ContentScale.Fit
                     )
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
                     Box(
                         modifier = Modifier
-                            .width((54 * barFraction.value).dp)
+                            .width((58 * barFraction.value).dp)
                             .height(2.dp)
                             .background(Color(0xFFB31E2D))
                     )
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
                     Text(
                         text = "GRADE",
                         fontSize = 11.sp,
-                        letterSpacing = 4.sp,
-                        color = TextMuted,
+                        letterSpacing = 5.sp,
+                        color = TextInk.copy(alpha = 0.9f * subAlpha.value),
                         fontWeight = FontWeight.Medium
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "STUDIO COLOR ENGINE",
+                        fontSize = 8.sp,
+                        letterSpacing = 2.5.sp,
+                        color = TextMuted.copy(alpha = 0.72f * subAlpha.value)
                     )
                 }
             }
+        }
+
+        // Manual Camera2 overlay (JPG & DNG directly into internal Vault!)
+        if (showCamera) {
+            ZxManualCameraScreen(
+                onClose = { showCamera = false },
+                onCaptured = { savedId, isRaw ->
+                    vaultPhotos = listVaultPhotos(context)
+                    showCamera = false
+                    val tag = if (isRaw) "DNG (RAW)" else "JPG"
+                    bannerState = ExportBannerState("Foto $tag disimpan ke Koleksi", "Ketuk foto untuk mulai mengedit ($savedId)")
+                },
+                onError = { msg ->
+                    bannerState = ExportBannerState("Kamera", msg, isError = true)
+                }
+            )
         }
 
         // Processing overlay (Export or AI Erase)
@@ -3756,6 +3872,528 @@ fun ZxGradeApp() {
                         Text(exportStage, fontSize = 12.sp, color = TextMuted)
                     }
                 }
+            }
+        }
+    }
+}
+
+
+// =========================================================================
+// MANUAL CAMERA2 SCREEN (JPG & DNG DIRECT TO INTERNAL VAULT)
+// =========================================================================
+
+private enum class CamFormat(val label: String) {
+    JPG("JPG"),
+    DNG("DNG")
+}
+
+private enum class CamWbPreset(val label: String, val awbMode: Int) {
+    AUTO("AWB", CameraMetadata.CONTROL_AWB_MODE_AUTO),
+    DAY("5500K", CameraMetadata.CONTROL_AWB_MODE_DAYLIGHT),
+    CLOUD("6500K", CameraMetadata.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT),
+    TUNG("3200K", CameraMetadata.CONTROL_AWB_MODE_INCANDESCENT),
+    FLUO("4000K", CameraMetadata.CONTROL_AWB_MODE_FLUORESCENT)
+}
+
+@SuppressLint("MissingPermission")
+@Composable
+private fun ZxManualCameraScreen(
+    onClose: () -> Unit,
+    onCaptured: (String, Boolean) -> Unit,
+    onError: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val camManager = remember { context.getSystemService(Context.CAMERA_SERVICE) as CameraManager }
+
+    var cameraId by remember { mutableStateOf<String?>(null) }
+    var rawSupported by remember { mutableStateOf(false) }
+    var isoRange by remember { mutableStateOf<Range<Int>?>(null) }
+    var exposureRange by remember { mutableStateOf<Range<Long>?>(null) }
+    var minFocusDist by remember { mutableStateOf(0f) }
+    var evRange by remember { mutableStateOf<Range<Int>?>(null) }
+    var sensorOrientation by remember { mutableStateOf(90) }
+
+    var selectedFormat by remember { mutableStateOf(CamFormat.JPG) }
+    var manualAe by remember { mutableStateOf(false) }
+    var isoValue by remember { mutableStateOf(200f) }
+    var shutterIdx by remember { mutableStateOf(4) }
+    var evStep by remember { mutableStateOf(0) }
+    var manualFocus by remember { mutableStateOf(false) }
+    var focusNorm by remember { mutableStateOf(0.5f) }
+    var wbPreset by remember { mutableStateOf(CamWbPreset.AUTO) }
+    var activeControl by remember { mutableStateOf("ISO") }
+    var isCapturing by remember { mutableStateOf(false) }
+    var statusText by remember { mutableStateOf("") }
+
+    val shutterOptions = remember {
+        listOf(
+            "1/4000" to 250_000L,
+            "1/1000" to 1_000_000L,
+            "1/500" to 2_000_000L,
+            "1/250" to 4_000_000L,
+            "1/125" to 8_000_000L,
+            "1/60" to 16_666_667L,
+            "1/30" to 33_333_333L,
+            "1/15" to 66_666_667L,
+            "1/8" to 125_000_000L,
+            "1/4" to 250_000_000L,
+            "1/2" to 500_000_000L,
+            "1s" to 1_000_000_000L
+        )
+    }
+
+    var cameraDeviceRef by remember { mutableStateOf<CameraDevice?>(null) }
+    var captureSessionRef by remember { mutableStateOf<CameraCaptureSession?>(null) }
+    var previewSurfaceRef by remember { mutableStateOf<Surface?>(null) }
+    var jpegReaderRef by remember { mutableStateOf<ImageReader?>(null) }
+    var rawReaderRef by remember { mutableStateOf<ImageReader?>(null) }
+    var bgThreadRef by remember { mutableStateOf<HandlerThread?>(null) }
+    var bgHandlerRef by remember { mutableStateOf<Handler?>(null) }
+
+    var pendingCaptureId by remember { mutableStateOf<String?>(null) }
+    var pendingRawResult by remember { mutableStateOf<TotalCaptureResult?>(null) }
+    var pendingRawImage by remember { mutableStateOf<android.media.Image?>(null) }
+    var pendingJpegBytes by remember { mutableStateOf<ByteArray?>(null) }
+
+    fun applyRequestParams(builder: CaptureRequest.Builder) {
+        builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+        builder.set(CaptureRequest.CONTROL_AWB_MODE, wbPreset.awbMode)
+        if (manualAe) {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+            val iso = isoRange?.let { isoValue.roundToInt().coerceIn(it.lower, it.upper) } ?: 200
+            val expRaw = shutterOptions.getOrNull(shutterIdx)?.second ?: 8_000_000L
+            val exp = exposureRange?.let { expRaw.coerceIn(it.lower, it.upper) } ?: expRaw
+            builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
+        } else {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+            evRange?.let { r ->
+                builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evStep.coerceIn(r.lower, r.upper))
+            }
+        }
+        if (manualFocus && minFocusDist > 0f) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+            builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusNorm * minFocusDist)
+        } else {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        }
+    }
+
+    fun updatePreview() {
+        val dev = cameraDeviceRef ?: return
+        val session = captureSessionRef ?: return
+        val surf = previewSurfaceRef ?: return
+        val handler = bgHandlerRef ?: return
+        try {
+            val req = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(surf)
+                applyRequestParams(this)
+            }
+            session.setRepeatingRequest(req.build(), null, handler)
+        } catch (_: Exception) {}
+    }
+
+    fun tryFinalizeRawCapture() {
+        val id = pendingCaptureId ?: return
+        val rawImg = pendingRawImage ?: return
+        val result = pendingRawResult ?: return
+        val cid = cameraId ?: return
+        val jpegBytes = pendingJpegBytes
+        pendingCaptureId = null
+        pendingRawImage = null
+        pendingRawResult = null
+        pendingJpegBytes = null
+
+        try {
+            val dir = getVaultDir(context)
+            val dngFile = File(dir, "$id.dng")
+            val chars = camManager.getCameraCharacteristics(cid)
+            DngCreator(chars, result).use { dngCreator ->
+                FileOutputStream(dngFile).use { out ->
+                    dngCreator.writeImage(out, rawImg)
+                }
+            }
+            rawImg.close()
+
+            // Save fast preview JPG + thumb + meta inside Vault so it opens instantly in editor
+            val previewBmp = if (jpegBytes != null) {
+                val decoded = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
+                val rot = android.graphics.Matrix().apply { postRotate(sensorOrientation.toFloat()) }
+                val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, rot, true)
+                if (rotated !== decoded) decoded.recycle()
+                rotated
+            } else null
+
+            if (previewBmp != null) {
+                savePhotoToVault(context, id, previewBmp, EditState())
+                previewBmp.recycle()
+            }
+            isCapturing = false
+            onCaptured(id, true)
+        } catch (e: Exception) {
+            try { rawImg.close() } catch (_: Exception) {}
+            isCapturing = false
+            onError("Gagal simpan DNG: ${e.message}")
+        }
+    }
+
+    fun triggerCapture() {
+        val dev = cameraDeviceRef ?: return
+        val session = captureSessionRef ?: return
+        val handler = bgHandlerRef ?: return
+        if (isCapturing) return
+        isCapturing = true
+        val newId = "cam_${System.currentTimeMillis()}"
+        pendingCaptureId = newId
+        pendingRawImage = null
+        pendingRawResult = null
+        pendingJpegBytes = null
+        statusText = if (selectedFormat == CamFormat.DNG) "Menyimpan DNG..." else "Memotret..."
+
+        try {
+            val req = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                applyRequestParams(this)
+                jpegReaderRef?.surface?.let { addTarget(it) }
+                if (selectedFormat == CamFormat.DNG && rawSupported) {
+                    rawReaderRef?.surface?.let { addTarget(it) }
+                }
+                set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+            }
+            session.capture(req.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+                    if (selectedFormat == CamFormat.DNG && rawSupported) {
+                        pendingRawResult = res
+                        tryFinalizeRawCapture()
+                    }
+                }
+            }, handler)
+        } catch (e: Exception) {
+            isCapturing = false
+            statusText = ""
+            onError("Gagal memotret: ${e.message}")
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val chosen = camManager.cameraIdList.firstOrNull { id ->
+            val c = camManager.getCameraCharacteristics(id)
+            c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+        } ?: camManager.cameraIdList.firstOrNull()
+        if (chosen == null) {
+            onError("Kamera belakang tidak ditemukan")
+            onClose()
+            return@LaunchedEffect
+        }
+        cameraId = chosen
+        val chars = camManager.getCameraCharacteristics(chosen)
+        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+        rawSupported = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+        isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        exposureRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+        evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        isoRange?.let { isoValue = (200).coerceIn(it.lower, it.upper).toFloat() }
+    }
+
+    LaunchedEffect(manualAe, isoValue, shutterIdx, evStep, manualFocus, focusNorm, wbPreset) {
+        updatePreview()
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            try { captureSessionRef?.close() } catch (_: Exception) {}
+            try { cameraDeviceRef?.close() } catch (_: Exception) {}
+            try { jpegReaderRef?.close() } catch (_: Exception) {}
+            try { rawReaderRef?.close() } catch (_: Exception) {}
+            try { bgThreadRef?.quitSafely() } catch (_: Exception) {}
+        }
+    }
+
+    BackHandler { onClose() }
+
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+        // Live camera preview TextureView
+        if (cameraId != null) {
+            AndroidView(
+                factory = { ctx ->
+                    TextureView(ctx).apply {
+                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                                val cid = cameraId ?: return
+                                val thread = HandlerThread("ZXCamThread").apply { start() }
+                                val handler = Handler(thread.looper)
+                                bgThreadRef = thread
+                                bgHandlerRef = handler
+
+                                val chars = camManager.getCameraCharacteristics(cid)
+                                val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
+                                val jpegSizes = map.getOutputSizes(ImageFormat.JPEG) ?: arrayOf(Size(1920, 1080))
+                                val bestJpeg = jpegSizes.maxByOrNull { it.width * it.height } ?: Size(1920, 1080)
+                                val jpegReader = ImageReader.newInstance(bestJpeg.width, bestJpeg.height, ImageFormat.JPEG, 2)
+                                jpegReader.setOnImageAvailableListener({ reader ->
+                                    val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                                    val buf = img.planes[0].buffer
+                                    val bytes = ByteArray(buf.remaining())
+                                    buf.get(bytes)
+                                    img.close()
+
+                                    if (selectedFormat == CamFormat.DNG && rawSupported) {
+                                        pendingJpegBytes = bytes
+                                        tryFinalizeRawCapture()
+                                    } else {
+                                        val id = pendingCaptureId ?: "cam_${System.currentTimeMillis()}"
+                                        pendingCaptureId = null
+                                        try {
+                                            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                            val rot = android.graphics.Matrix().apply { postRotate(sensorOrientation.toFloat()) }
+                                            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, rot, true)
+                                            if (rotated !== decoded) decoded.recycle()
+                                            savePhotoToVault(context, id, rotated, EditState())
+                                            rotated.recycle()
+                                            isCapturing = false
+                                            onCaptured(id, false)
+                                        } catch (e: Exception) {
+                                            isCapturing = false
+                                            onError("Gagal simpan JPG: ${e.message}")
+                                        }
+                                    }
+                                }, handler)
+                                jpegReaderRef = jpegReader
+
+                                val targets = mutableListOf<Surface>()
+                                st.setDefaultBufferSize(1280, 960)
+                                val previewSurf = Surface(st)
+                                previewSurfaceRef = previewSurf
+                                targets.add(previewSurf)
+                                targets.add(jpegReader.surface)
+
+                                if (rawSupported) {
+                                    val rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR)
+                                    val bestRaw = rawSizes?.maxByOrNull { it.width * it.height }
+                                    if (bestRaw != null) {
+                                        val rReader = ImageReader.newInstance(bestRaw.width, bestRaw.height, ImageFormat.RAW_SENSOR, 2)
+                                        rReader.setOnImageAvailableListener({ reader ->
+                                            val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                                            pendingRawImage = img
+                                            tryFinalizeRawCapture()
+                                        }, handler)
+                                        rawReaderRef = rReader
+                                        targets.add(rReader.surface)
+                                    }
+                                }
+
+                                camManager.openCamera(cid, object : CameraDevice.StateCallback() {
+                                    override fun onOpened(camera: CameraDevice) {
+                                        cameraDeviceRef = camera
+                                        camera.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
+                                            override fun onConfigured(session: CameraCaptureSession) {
+                                                captureSessionRef = session
+                                                updatePreview()
+                                            }
+                                            override fun onConfigureFailed(session: CameraCaptureSession) {
+                                                onError("Gagal konfigurasi sesi kamera")
+                                            }
+                                        }, handler)
+                                    }
+                                    override fun onDisconnected(camera: CameraDevice) { camera.close() }
+                                    override fun onError(camera: CameraDevice, error: Int) {
+                                        camera.close()
+                                        onError("Error kamera ($error)")
+                                    }
+                                }, handler)
+                            }
+                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
+                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
+                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // Top Bar (Close + JPG/DNG Format Toggle)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.TopCenter)
+                .background(Color.Black.copy(alpha = 0.55f))
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "← Tutup",
+                fontSize = 13.sp,
+                color = TextInk,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF1E1E24))
+                    .clickable { onClose() }
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                CamFormat.values().forEach { fmt ->
+                    val enabled = fmt == CamFormat.JPG || rawSupported
+                    val active = fmt == selectedFormat
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (active) AccentCrimson else Color(0xFF1E1E24))
+                            .border(1.dp, if (active) AccentCrimson else BorderLine, RoundedCornerShape(8.dp))
+                            .clickable(enabled = enabled) { selectedFormat = fmt }
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = if (fmt == CamFormat.DNG && !rawSupported) "DNG (N/A)" else fmt.label,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = when {
+                                active -> Color(0xFF0A0A0C)
+                                !enabled -> TextMuted.copy(alpha = 0.45f)
+                                else -> TextInk
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Bottom Manual Controls + Shutter Button
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.BottomCenter)
+                .background(Color(0xFF0A0A0C).copy(alpha = 0.88f))
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            // Parameter tabs
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                listOf("ISO", "S", "EV", "AF/MF", "WB").forEach { key ->
+                    val active = activeControl == key
+                    Text(
+                        text = key,
+                        fontSize = 11.sp,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                        color = if (active) TextInk else TextMuted,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (active) Color(0xFF282830) else Color.Transparent)
+                            .clickable { activeControl = key }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // Active manual control slider / chips
+            when (activeControl) {
+                "ISO" -> {
+                    val range = isoRange
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (manualAe) "ISO ${isoValue.roundToInt()}" else "ISO Auto", fontSize = 11.sp, color = TextInk)
+                        Text(if (manualAe) "Kembali Auto" else "Manual", fontSize = 10.sp, color = AccentCrimson, modifier = Modifier.clickable { manualAe = !manualAe })
+                    }
+                    if (manualAe && range != null) {
+                        Slider(
+                            value = isoValue.coerceIn(range.lower.toFloat(), range.upper.toFloat()),
+                            onValueChange = { isoValue = it },
+                            valueRange = range.lower.toFloat()..range.upper.toFloat(),
+                            colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine),
+                            modifier = Modifier.height(28.dp)
+                        )
+                    }
+                }
+                "S" -> {
+                    val label = shutterOptions.getOrNull(shutterIdx)?.first ?: "1/125"
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (manualAe) "Shutter $label" else "Shutter Auto", fontSize = 11.sp, color = TextInk)
+                        Text(if (manualAe) "Kembali Auto" else "Manual", fontSize = 10.sp, color = AccentCrimson, modifier = Modifier.clickable { manualAe = !manualAe })
+                    }
+                    if (manualAe) {
+                        Slider(
+                            value = shutterIdx.toFloat(),
+                            onValueChange = { shutterIdx = it.roundToInt().coerceIn(0, shutterOptions.lastIndex) },
+                            valueRange = 0f..shutterOptions.lastIndex.toFloat(),
+                            colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine),
+                            modifier = Modifier.height(28.dp)
+                        )
+                    }
+                }
+                "EV" -> {
+                    val r = evRange ?: Range(-4, 4)
+                    Text("Kompensasi EV: ${if (evStep > 0) "+$evStep" else "$evStep"}", fontSize = 11.sp, color = TextInk)
+                    Slider(
+                        value = evStep.toFloat(),
+                        onValueChange = {
+                            manualAe = false
+                            evStep = it.roundToInt().coerceIn(r.lower, r.upper)
+                        },
+                        valueRange = r.lower.toFloat()..r.upper.toFloat(),
+                        colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine),
+                        modifier = Modifier.height(28.dp)
+                    )
+                }
+                "AF/MF" -> {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (manualFocus) "Fokus Manual (${(focusNorm * 100).roundToInt()}%)" else "Fokus Otomatis (AF)", fontSize = 11.sp, color = TextInk)
+                        Text(if (manualFocus) "Auto AF" else "Manual MF", fontSize = 10.sp, color = AccentCrimson, modifier = Modifier.clickable { manualFocus = !manualFocus })
+                    }
+                    if (manualFocus) {
+                        Slider(
+                            value = focusNorm,
+                            onValueChange = { focusNorm = it },
+                            valueRange = 0f..1f,
+                            colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine),
+                            modifier = Modifier.height(28.dp)
+                        )
+                    }
+                }
+                "WB" -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        CamWbPreset.values().forEach { p ->
+                            val active = p == wbPreset
+                            Text(
+                                text = p.label,
+                                fontSize = 11.sp,
+                                color = if (active) Color(0xFF0A0A0C) else TextInk,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (active) AccentCrimson else Color(0xFF222229))
+                                    .clickable { wbPreset = p }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Shutter Row
+            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Box(
+                    modifier = Modifier
+                        .size(64.dp)
+                        .clip(CircleShape)
+                        .border(3.dp, if (isCapturing) TextMuted else TextInk, CircleShape)
+                        .padding(5.dp)
+                        .clip(CircleShape)
+                        .background(if (selectedFormat == CamFormat.DNG) Color(0xFFB31E2D) else TextInk)
+                        .clickable(enabled = !isCapturing) { triggerCapture() }
+                )
+                if (statusText.isNotEmpty()) {
+                    Text(statusText, fontSize = 10.sp, color = TextMuted, modifier = Modifier.align(Alignment.CenterStart))
+                }
+                Text(
+                    text = if (selectedFormat == CamFormat.DNG) "RAW -> Koleksi" else "JPG -> Koleksi",
+                    fontSize = 9.sp,
+                    color = TextMuted,
+                    modifier = Modifier.align(Alignment.CenterEnd)
+                )
             }
         }
     }
