@@ -3360,7 +3360,11 @@ fun ZxGradeApp() {
                                         } else {
                                             0f
                                         }
-                                        onDispose { glRenderer.maskOverlayMode = 0f }
+                                        glSurfaceView?.requestRender()
+                                        onDispose {
+                                            glRenderer.maskOverlayMode = 0f
+                                            glSurfaceView?.requestRender()
+                                        }
                                     }
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -3383,11 +3387,17 @@ fun ZxGradeApp() {
                                                 .padding(horizontal = 8.dp, vertical = 3.dp)
                                         )
                                     }
+                                    val applyMaskUpdate: (MaskLayerEdit) -> Unit = { updated ->
+                                        val nextState = editState.updateActiveMaskEdit { updated }
+                                        editState = nextState
+                                        glRenderer.editState = nextState
+                                        glSurfaceView?.requestRender()
+                                    }
                                     listOf(
-                                        Triple("Cahaya", activeLayer.exposure) { v: Float -> editState = editState.updateActiveMaskEdit { it.copy(exposure = v) } },
-                                        Triple("Kontras", activeLayer.contrast) { v: Float -> editState = editState.updateActiveMaskEdit { it.copy(contrast = v) } },
-                                        Triple("Saturasi", activeLayer.saturation) { v: Float -> editState = editState.updateActiveMaskEdit { it.copy(saturation = v) } },
-                                        Triple("Warmth", activeLayer.warmth) { v: Float -> editState = editState.updateActiveMaskEdit { it.copy(warmth = v) } }
+                                        Triple("Cahaya", activeLayer.exposure) { v: Float -> applyMaskUpdate(activeLayer.copy(exposure = v)) },
+                                        Triple("Kontras", activeLayer.contrast) { v: Float -> applyMaskUpdate(activeLayer.copy(contrast = v)) },
+                                        Triple("Saturasi", activeLayer.saturation) { v: Float -> applyMaskUpdate(activeLayer.copy(saturation = v)) },
+                                        Triple("Warmth", activeLayer.warmth) { v: Float -> applyMaskUpdate(activeLayer.copy(warmth = v)) }
                                     ).forEach { (lbl, valF, onChg) ->
                                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                             Text("$lbl (${editState.maskTarget.label})", fontSize = 10.sp, color = TextMuted)
@@ -3407,7 +3417,10 @@ fun ZxGradeApp() {
                                             fontSize = 10.sp,
                                             color = TextMuted,
                                             modifier = Modifier.clickable {
-                                                editState = editState.updateActiveMaskEdit { MaskLayerEdit() }
+                                                val resetState = editState.updateActiveMaskEdit { MaskLayerEdit() }
+                                                editState = resetState
+                                                glRenderer.editState = resetState
+                                                glSurfaceView?.requestRender()
                                             }
                                         )
                                     }
