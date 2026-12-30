@@ -949,8 +949,18 @@ private fun TabVectorIcon(
                 drawPath(path2, color = tint, style = stroke)
             }
             EditorTab.MASK -> {
-                drawRect(color = tint, topLeft = Offset(w * 0.16f, h * 0.16f), size = Size(w * 0.68f, h * 0.68f), style = stroke)
-                drawCircle(color = tint, radius = w * 0.19f, center = Offset(w * 0.5f, h * 0.5f), style = stroke)
+                drawRect(
+                    color = tint,
+                    topLeft = Offset(w * 0.16f, h * 0.16f),
+                    size = androidx.compose.ui.geometry.Size(w * 0.68f, h * 0.68f),
+                    style = stroke
+                )
+                drawCircle(
+                    color = tint,
+                    radius = minOf(w, h) * 0.19f,
+                    center = Offset(w * 0.5f, h * 0.5f),
+                    style = stroke
+                )
             }
             EditorTab.PRESET -> {
                 val path = Path().apply {
@@ -1379,7 +1389,7 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId)
         GLES20.glUniform1i(uMaskTextureLoc, 1)
         GLES20.glUniform1f(uHasSubjectMaskLoc, if (hasSubjectMask) 1f else 0f)
-        GLES20.glUniform1f(uBokehUseSubjectLoc, if (s.bokehMode == BokehMode.SUBJECT && maskExposure == 0f && maskContrast == 0f && maskSaturation == 0f && maskWarmth == 0f) 1f else 0f)
+        GLES20.glUniform1f(uBokehUseSubjectLoc, if (s.bokehMode == BokehMode.SUBJECT && s.maskExposure == 0f && s.maskContrast == 0f && s.maskSaturation == 0f && s.maskWarmth == 0f) 1f else 0f)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glUniform2f(uTexelSizeLoc, 1f / texW.toFloat(), 1f / texH.toFloat())
         GLES20.glUniform1f(uBypassLoc, if (bypass) 1f else 0f)
@@ -3202,12 +3212,14 @@ fun ZxGradeApp() {
                                     }
                                     OutlinedButton(
                                         onClick = {
-                                            val bmp = sourceBitmap ?: return@OutlinedButton
+                                            val bmp = fullBitmap ?: return@OutlinedButton
                                             isSegmenting = true
-                                            segmentSubjectMask(
+                                            runSubjectSegmentation(
+                                                context = context,
                                                 bitmap = bmp,
                                                 onResult = { mask ->
-                                                    subjectMask = mask
+                                                    subjectMaskBitmap = mask
+                                                    glRenderer.setSubjectMaskBitmap(mask)
                                                     isSegmenting = false
                                                     bannerState = ExportBannerState("Mask AI siap", "Geser slider untuk atur ${editState.maskTarget.label}")
                                                 },
@@ -3222,14 +3234,14 @@ fun ZxGradeApp() {
                                         modifier = Modifier.weight(1.2f)
                                     ) {
                                         Text(
-                                            text = if (isSegmenting) "Deteksi..." else if (subjectMask != null) "Deteksi Ulang" else "Deteksi AI",
+                                            text = if (isSegmenting) "Deteksi..." else if (subjectMaskBitmap != null) "Deteksi Ulang" else "Deteksi AI",
                                             fontSize = 11.sp,
                                             color = TextInk
                                         )
                                     }
                                 }
 
-                                if (subjectMask == null) {
+                                if (subjectMaskBitmap == null) {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
