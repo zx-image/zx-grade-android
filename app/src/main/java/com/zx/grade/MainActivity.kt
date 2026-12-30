@@ -3887,6 +3887,57 @@ private enum class CamFormat(val label: String) {
     DNG("DNG")
 }
 
+private enum class CamRatio(val label: String, val aspectFloat: Float) {
+    R3_4("3:4", 3f / 4f),
+    R1_1("1:1", 1f),
+    R9_16("9:16", 9f / 16f)
+}
+
+private fun cropBitmapToRatio(bmp: Bitmap, ratio: CamRatio): Bitmap {
+    val w = bmp.width
+    val h = bmp.height
+    if (w <= 0 || h <= 0) return bmp
+    val targetAspect = ratio.aspectFloat
+    val currentAspect = w.toFloat() / h.toFloat()
+    if (kotlin.math.abs(currentAspect - targetAspect) < 0.01f) return bmp
+    return if (currentAspect > targetAspect) {
+        val newW = (h * targetAspect).roundToInt().coerceIn(1, w)
+        val x = (w - newW) / 2
+        val cropped = Bitmap.createBitmap(bmp, x, 0, newW, h)
+        if (cropped !== bmp) bmp.recycle()
+        cropped
+    } else {
+        val newH = (w / targetAspect).roundToInt().coerceIn(1, h)
+        val y = (h - newH) / 2
+        val cropped = Bitmap.createBitmap(bmp, 0, y, w, newH)
+        if (cropped !== bmp) bmp.recycle()
+        cropped
+    }
+}
+
+private fun configureTextureViewTransform(view: TextureView, bufW: Int, bufH: Int) {
+    val vw = view.width.toFloat()
+    val vh = view.height.toFloat()
+    if (vw <= 0f || vh <= 0f || bufW <= 0 || bufH <= 0) return
+    // Camera buffer in portrait is rotated: effective displayed aspect is bufH / bufW
+    val effAspect = bufH.toFloat() / bufW.toFloat()
+    val viewAspect = vw / vh
+    val sx: Float
+    val sy: Float
+    if (effAspect > viewAspect) {
+        // Buffer wider than view -> fill height, crop width evenly
+        sx = effAspect / viewAspect
+        sy = 1f
+    } else {
+        // Buffer taller than view -> fill width, crop height evenly
+        sx = 1f
+        sy = viewAspect / effAspect
+    }
+    val matrix = android.graphics.Matrix()
+    matrix.setScale(sx, sy, vw / 2f, vh / 2f)
+    view.setTransform(matrix)
+}
+
 private enum class CamWbPreset(val label: String, val awbMode: Int) {
     AUTO("AWB", CameraMetadata.CONTROL_AWB_MODE_AUTO),
     DAY("5500K", CameraMetadata.CONTROL_AWB_MODE_DAYLIGHT),
@@ -3914,6 +3965,10 @@ private fun ZxManualCameraScreen(
     var sensorOrientation by remember { mutableStateOf(90) }
 
     var selectedFormat by remember { mutableStateOf(CamFormat.JPG) }
+    var selectedRatio by remember { mutableStateOf(CamRatio.R3_4) }
+    var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
+    var previewBufW by remember { mutableStateOf(1280) }
+    var previewBufH by remember { mutableStateOf(960) }
     var manualAe by remember { mutableStateOf(false) }
     var isoValue by remember { mutableStateOf(200f) }
     var shutterIdx by remember { mutableStateOf(4) }
@@ -4025,8 +4080,9 @@ private fun ZxManualCameraScreen(
             } else null
 
             if (previewBmp != null) {
-                savePhotoToVault(context, id, previewBmp, EditState())
-                previewBmp.recycle()
+                val finalBmp = cropBitmapToRatio(previewBmp, selectedRatio)
+                savePhotoToVault(context, id, finalBmp, EditState())
+                finalBmp.recycle()
             }
             isCapturing = false
             onCaptured(id, true)
@@ -4100,6 +4156,12 @@ private fun ZxManualCameraScreen(
         updatePreview()
     }
 
+    LaunchedEffect(selectedRatio, previewBufW, previewBufH) {
+        textureViewRef?.post {
+            textureViewRef?.let { configureTextureViewTransform(it, previewBufW, previewBufH) }
+        }
+    }
+
     DisposableEffect(Unit) {
         onDispose {
             try { captureSessionRef?.close() } catch (_: Exception) {}
@@ -4113,104 +4175,136 @@ private fun ZxManualCameraScreen(
     BackHandler { onClose() }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
-        // Live camera preview TextureView
-        if (cameraId != null) {
-            AndroidView(
-                factory = { ctx ->
-                    TextureView(ctx).apply {
-                        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                                val cid = cameraId ?: return
-                                val thread = HandlerThread("ZXCamThread").apply { start() }
-                                val handler = Handler(thread.looper)
-                                bgThreadRef = thread
-                                bgHandlerRef = handler
+        // Aspect-ratio-locked viewfinder container (prevents vertical stretching!)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = 56.dp, bottom = 186.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            if (cameraId != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .aspectRatio(selectedRatio.aspectFloat, matchHeightConstraintsFirst = true)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(Color.Black)
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                textureViewRef = this
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                                        val cid = cameraId ?: return
+                                        val thread = HandlerThread("ZXCamThread").apply { start() }
+                                        val handler = Handler(thread.looper)
+                                        bgThreadRef = thread
+                                        bgHandlerRef = handler
 
-                                val chars = camManager.getCameraCharacteristics(cid)
-                                val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
-                                val jpegSizes = map.getOutputSizes(ImageFormat.JPEG) ?: arrayOf(Size(1920, 1080))
-                                val bestJpeg = jpegSizes.maxByOrNull { it.width * it.height } ?: Size(1920, 1080)
-                                val jpegReader = ImageReader.newInstance(bestJpeg.width, bestJpeg.height, ImageFormat.JPEG, 2)
-                                jpegReader.setOnImageAvailableListener({ reader ->
-                                    val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                                    val buf = img.planes[0].buffer
-                                    val bytes = ByteArray(buf.remaining())
-                                    buf.get(bytes)
-                                    img.close()
-
-                                    if (selectedFormat == CamFormat.DNG && rawSupported) {
-                                        pendingJpegBytes = bytes
-                                        tryFinalizeRawCapture()
-                                    } else {
-                                        val id = pendingCaptureId ?: "cam_${System.currentTimeMillis()}"
-                                        pendingCaptureId = null
-                                        try {
-                                            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                                            val rot = android.graphics.Matrix().apply { postRotate(sensorOrientation.toFloat()) }
-                                            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, rot, true)
-                                            if (rotated !== decoded) decoded.recycle()
-                                            savePhotoToVault(context, id, rotated, EditState())
-                                            rotated.recycle()
-                                            isCapturing = false
-                                            onCaptured(id, false)
-                                        } catch (e: Exception) {
-                                            isCapturing = false
-                                            onError("Gagal simpan JPG: ${e.message}")
-                                        }
-                                    }
-                                }, handler)
-                                jpegReaderRef = jpegReader
-
-                                val targets = mutableListOf<Surface>()
-                                st.setDefaultBufferSize(1280, 960)
-                                val previewSurf = Surface(st)
-                                previewSurfaceRef = previewSurf
-                                targets.add(previewSurf)
-                                targets.add(jpegReader.surface)
-
-                                if (rawSupported) {
-                                    val rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR)
-                                    val bestRaw = rawSizes?.maxByOrNull { it.width * it.height }
-                                    if (bestRaw != null) {
-                                        val rReader = ImageReader.newInstance(bestRaw.width, bestRaw.height, ImageFormat.RAW_SENSOR, 2)
-                                        rReader.setOnImageAvailableListener({ reader ->
+                                        val chars = camManager.getCameraCharacteristics(cid)
+                                        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return
+                                        val jpegSizes = map.getOutputSizes(ImageFormat.JPEG) ?: arrayOf(Size(1920, 1080))
+                                        val bestJpeg = jpegSizes.maxByOrNull { it.width * it.height } ?: Size(1920, 1080)
+                                        val jpegReader = ImageReader.newInstance(bestJpeg.width, bestJpeg.height, ImageFormat.JPEG, 2)
+                                        jpegReader.setOnImageAvailableListener({ reader ->
                                             val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                                            pendingRawImage = img
-                                            tryFinalizeRawCapture()
-                                        }, handler)
-                                        rawReaderRef = rReader
-                                        targets.add(rReader.surface)
-                                    }
-                                }
+                                            val buf = img.planes[0].buffer
+                                            val bytes = ByteArray(buf.remaining())
+                                            buf.get(bytes)
+                                            img.close()
 
-                                camManager.openCamera(cid, object : CameraDevice.StateCallback() {
-                                    override fun onOpened(camera: CameraDevice) {
-                                        cameraDeviceRef = camera
-                                        camera.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
-                                            override fun onConfigured(session: CameraCaptureSession) {
-                                                captureSessionRef = session
-                                                updatePreview()
+                                            if (selectedFormat == CamFormat.DNG && rawSupported) {
+                                                pendingJpegBytes = bytes
+                                                tryFinalizeRawCapture()
+                                            } else {
+                                                val id = pendingCaptureId ?: "cam_${System.currentTimeMillis()}"
+                                                pendingCaptureId = null
+                                                try {
+                                                    val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                                                    val rot = android.graphics.Matrix().apply { postRotate(sensorOrientation.toFloat()) }
+                                                    val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, rot, true)
+                                                    if (rotated !== decoded) decoded.recycle()
+                                                    val finalBmp = cropBitmapToRatio(rotated, selectedRatio)
+                                                    savePhotoToVault(context, id, finalBmp, EditState())
+                                                    finalBmp.recycle()
+                                                    isCapturing = false
+                                                    onCaptured(id, false)
+                                                } catch (e: Exception) {
+                                                    isCapturing = false
+                                                    onError("Gagal simpan JPG: ${e.message}")
+                                                }
                                             }
-                                            override fun onConfigureFailed(session: CameraCaptureSession) {
-                                                onError("Gagal konfigurasi sesi kamera")
+                                        }, handler)
+                                        jpegReaderRef = jpegReader
+
+                                        val targets = mutableListOf<Surface>()
+                                        val pSizes = map.getOutputSizes(SurfaceTexture::class.java)
+                                        val chosenPreview = pSizes
+                                            ?.filter { it.width in 960..1920 && kotlin.math.abs((it.width.toFloat() / it.height) - (4f / 3f)) < 0.05f }
+                                            ?.maxByOrNull { it.width * it.height }
+                                            ?: Size(1280, 960)
+                                        previewBufW = chosenPreview.width
+                                        previewBufH = chosenPreview.height
+                                        st.setDefaultBufferSize(chosenPreview.width, chosenPreview.height)
+                                        post { configureTextureViewTransform(this@apply, chosenPreview.width, chosenPreview.height) }
+
+                                        val previewSurf = Surface(st)
+                                        previewSurfaceRef = previewSurf
+                                        targets.add(previewSurf)
+                                        targets.add(jpegReader.surface)
+
+                                        if (rawSupported) {
+                                            val rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR)
+                                            val bestRaw = rawSizes?.maxByOrNull { it.width * it.height }
+                                            if (bestRaw != null) {
+                                                val rReader = ImageReader.newInstance(bestRaw.width, bestRaw.height, ImageFormat.RAW_SENSOR, 2)
+                                                rReader.setOnImageAvailableListener({ reader ->
+                                                    val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                                                    pendingRawImage = img
+                                                    tryFinalizeRawCapture()
+                                                }, handler)
+                                                rawReaderRef = rReader
+                                                targets.add(rReader.surface)
+                                            }
+                                        }
+
+                                        camManager.openCamera(cid, object : CameraDevice.StateCallback() {
+                                            override fun onOpened(camera: CameraDevice) {
+                                                cameraDeviceRef = camera
+                                                camera.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
+                                                    override fun onConfigured(session: CameraCaptureSession) {
+                                                        captureSessionRef = session
+                                                        updatePreview()
+                                                    }
+                                                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                                                        onError("Gagal konfigurasi sesi kamera")
+                                                    }
+                                                }, handler)
+                                            }
+                                            override fun onDisconnected(camera: CameraDevice) { camera.close() }
+                                            override fun onError(camera: CameraDevice, error: Int) {
+                                                camera.close()
+                                                onError("Error kamera ($error)")
                                             }
                                         }, handler)
                                     }
-                                    override fun onDisconnected(camera: CameraDevice) { camera.close() }
-                                    override fun onError(camera: CameraDevice, error: Int) {
-                                        camera.close()
-                                        onError("Error kamera ($error)")
+                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                        configureTextureViewTransform(this@apply, previewBufW, previewBufH)
                                     }
-                                }, handler)
+                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
+                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                                }
                             }
-                            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {}
-                            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
-                            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-                        }
-                    }
-                },
-                modifier = Modifier.fillMaxSize()
-            )
+                        },
+                        update = { view ->
+                            textureViewRef = view
+                            view.post { configureTextureViewTransform(view, previewBufW, previewBufH) }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
         }
 
         // Top Bar (Close + JPG/DNG Format Toggle)
@@ -4233,6 +4327,28 @@ private fun ZxManualCameraScreen(
                     .clickable { onClose() }
                     .padding(horizontal = 10.dp, vertical = 6.dp)
             )
+            // Ratio selector chips
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                CamRatio.values().forEach { r ->
+                    val active = r == selectedRatio
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(if (active) Color(0xFF2B2B34) else Color.Transparent)
+                            .border(1.dp, if (active) BorderActive else Color.Transparent, RoundedCornerShape(7.dp))
+                            .clickable { selectedRatio = r }
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = r.label,
+                            fontSize = 10.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (active) TextInk else TextMuted
+                        )
+                    }
+                }
+            }
+
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 CamFormat.values().forEach { fmt ->
                     val enabled = fmt == CamFormat.JPG || rawSupported
@@ -4382,7 +4498,7 @@ private fun ZxManualCameraScreen(
                         .border(3.dp, if (isCapturing) TextMuted else TextInk, CircleShape)
                         .padding(5.dp)
                         .clip(CircleShape)
-                        .background(if (selectedFormat == CamFormat.DNG) Color(0xFFB31E2D) else TextInk)
+                        .background(TextInk)
                         .clickable(enabled = !isCapturing) { triggerCapture() }
                 )
                 if (statusText.isNotEmpty()) {
