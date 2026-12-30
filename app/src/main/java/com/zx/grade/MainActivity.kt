@@ -30,6 +30,7 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.DngCreator
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.RggbChannelVector
 import android.media.ImageReader
 import android.os.Environment
 import android.os.Handler
@@ -168,6 +169,7 @@ private enum class EditorTab(val label: String) {
     WHEEL("Wheel"),
     DETAIL("Detail"),
     CROP("Rasio"),
+    MASK("Mask"),
     PRESET("Preset"),
     AI("AI")
 }
@@ -180,6 +182,11 @@ private enum class AiTool(val label: String) {
 private enum class BokehMode(val label: String) {
     SUBJECT("AI Bokeh"),
     RADIAL("Bokeh Lingkar")
+}
+
+private enum class MaskTarget(val label: String) {
+    SUBJECT("Subjek"),
+    BACKGROUND("Latar")
 }
 
 private enum class GradeParam(val label: String) {
@@ -295,7 +302,12 @@ private data class EditState(
     val bokehFeather: Float = 35f,  // 5..80 (%)
     val bokehX: Float = 0.5f,       // 0..1
     val bokehY: Float = 0.45f,      // 0..1
-    val bokehMode: BokehMode = BokehMode.SUBJECT
+    val bokehMode: BokehMode = BokehMode.SUBJECT,
+    val maskTarget: MaskTarget = MaskTarget.SUBJECT,
+    val maskExposure: Float = 0f,     // -100..100
+    val maskContrast: Float = 0f,     // -100..100
+    val maskSaturation: Float = 0f,   // -100..100
+    val maskWarmth: Float = 0f        // -100..100
 ) {
     fun geometryKey(): GeometryKey = GeometryKey(aspectPreset, customW, customH, baseRotationDeg, fineRotationDeg)
 
@@ -384,6 +396,11 @@ private data class EditState(
         o.put("bokehX", bokehX.toDouble())
         o.put("bokehY", bokehY.toDouble())
         o.put("bokehMode", bokehMode.name)
+        o.put("maskTarget", maskTarget.name)
+        o.put("maskExposure", maskExposure.toDouble())
+        o.put("maskContrast", maskContrast.toDouble())
+        o.put("maskSaturation", maskSaturation.toDouble())
+        o.put("maskWarmth", maskWarmth.toDouble())
 
         val hslObj = JSONObject()
         HslColor.values().forEach { c ->
@@ -462,7 +479,12 @@ private data class EditState(
                     bokehFeather = o.optDouble("bokehFeather", 35.0).toFloat(),
                     bokehX = o.optDouble("bokehX", 0.5).toFloat(),
                     bokehY = o.optDouble("bokehY", 0.45).toFloat(),
-                    bokehMode = BokehMode.values().firstOrNull { it.name == o.optString("bokehMode", BokehMode.SUBJECT.name) } ?: BokehMode.SUBJECT
+                    bokehMode = BokehMode.values().firstOrNull { it.name == o.optString("bokehMode", BokehMode.SUBJECT.name) } ?: BokehMode.SUBJECT,
+                    maskTarget = MaskTarget.values().firstOrNull { it.name == o.optString("maskTarget", MaskTarget.SUBJECT.name) } ?: MaskTarget.SUBJECT,
+                    maskExposure = o.optDouble("maskExposure", 0.0).toFloat(),
+                    maskContrast = o.optDouble("maskContrast", 0.0).toFloat(),
+                    maskSaturation = o.optDouble("maskSaturation", 0.0).toFloat(),
+                    maskWarmth = o.optDouble("maskWarmth", 0.0).toFloat()
                 )
             } catch (_: Exception) {
                 EditState()
@@ -926,6 +948,10 @@ private fun TabVectorIcon(
                 }
                 drawPath(path2, color = tint, style = stroke)
             }
+            EditorTab.MASK -> {
+                drawRect(color = tint, topLeft = Offset(w * 0.16f, h * 0.16f), size = Size(w * 0.68f, h * 0.68f), style = stroke)
+                drawCircle(color = tint, radius = w * 0.19f, center = Offset(w * 0.5f, h * 0.5f), style = stroke)
+            }
             EditorTab.PRESET -> {
                 val path = Path().apply {
                     moveTo(w * 0.24f, h * 0.14f)
@@ -1004,6 +1030,12 @@ uniform float uBokehStrength;
 uniform float uBokehRadius;
 uniform float uBokehFeather;
 uniform vec2 uBokehCenter;
+
+uniform float uMaskInvert;
+uniform float uMaskExposure;
+uniform float uMaskContrast;
+uniform float uMaskSaturation;
+uniform float uMaskWarmth;
 
 vec3 rgb2hsv(vec3 c) {
     vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
@@ -1149,6 +1181,22 @@ void main() {
     float wheelLumShift = uWheelLumShadow * wSh + uWheelLumMid * wMid + uWheelLumHigh * wHl;
 
     col = clamp(col + wheelColorShift + vec3(wheelLumShift), 0.0, 1.0);
+
+    // 8. Selective Masking Adjustments (Subjek / Latar)
+    if (uHasSubjectMask > 0.5 && (abs(uMaskExposure) > 0.001 || abs(uMaskContrast) > 0.001 || abs(uMaskSaturation) > 0.001 || abs(uMaskWarmth) > 0.001)) {
+        float mVal = texture2D(uMaskTexture, vTexCoord).r;
+        float mWeight = (uMaskInvert > 0.5) ? (1.0 - mVal) : mVal;
+        vec3 mCol = col;
+        mCol = mCol * pow(2.0, uMaskExposure * 1.6);
+        mCol = (mCol - 0.5) * (1.0 + uMaskContrast * 0.75) + 0.5;
+        float mLum = dot(mCol, vec3(0.299, 0.587, 0.114));
+        mCol = mix(vec3(mLum), mCol, 1.0 + uMaskSaturation);
+        mCol.r += uMaskWarmth * 0.12;
+        mCol.b -= uMaskWarmth * 0.12;
+        mCol = clamp(mCol, 0.0, 1.0);
+        col = mix(col, mCol, clamp(mWeight, 0.0, 1.0));
+    }
+
     gl_FragColor = vec4(col, 1.0);
 }
 """
@@ -1204,6 +1252,11 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
     private var uWheelBlendingLoc = 0; private var uWheelBalanceLoc = 0
     private var uBokehStrengthLoc = 0; private var uBokehRadiusLoc = 0
     private var uBokehFeatherLoc = 0; private var uBokehCenterLoc = 0
+    private var uMaskInvertLoc = 0
+    private var uMaskExposureLoc = 0
+    private var uMaskContrastLoc = 0
+    private var uMaskSaturationLoc = 0
+    private var uMaskWarmthLoc = 0
 
     private val hslBuffer = FloatArray(24)
 
@@ -1256,6 +1309,11 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
         uBokehRadiusLoc = GLES20.glGetUniformLocation(program, "uBokehRadius")
         uBokehFeatherLoc = GLES20.glGetUniformLocation(program, "uBokehFeather")
         uBokehCenterLoc = GLES20.glGetUniformLocation(program, "uBokehCenter")
+        uMaskInvertLoc = GLES20.glGetUniformLocation(program, "uMaskInvert")
+        uMaskExposureLoc = GLES20.glGetUniformLocation(program, "uMaskExposure")
+        uMaskContrastLoc = GLES20.glGetUniformLocation(program, "uMaskContrast")
+        uMaskSaturationLoc = GLES20.glGetUniformLocation(program, "uMaskSaturation")
+        uMaskWarmthLoc = GLES20.glGetUniformLocation(program, "uMaskWarmth")
 
         val textures = IntArray(2)
         GLES20.glGenTextures(2, textures, 0)
@@ -1321,7 +1379,7 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId)
         GLES20.glUniform1i(uMaskTextureLoc, 1)
         GLES20.glUniform1f(uHasSubjectMaskLoc, if (hasSubjectMask) 1f else 0f)
-        GLES20.glUniform1f(uBokehUseSubjectLoc, if (s.bokehMode == BokehMode.SUBJECT) 1f else 0f)
+        GLES20.glUniform1f(uBokehUseSubjectLoc, if (s.bokehMode == BokehMode.SUBJECT && maskExposure == 0f && maskContrast == 0f && maskSaturation == 0f && maskWarmth == 0f) 1f else 0f)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glUniform2f(uTexelSizeLoc, 1f / texW.toFloat(), 1f / texH.toFloat())
         GLES20.glUniform1f(uBypassLoc, if (bypass) 1f else 0f)
@@ -1360,6 +1418,11 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
         GLES20.glUniform1f(uBokehRadiusLoc, s.bokehRadius / 100f)
         GLES20.glUniform1f(uBokehFeatherLoc, s.bokehFeather / 100f)
         GLES20.glUniform2f(uBokehCenterLoc, s.bokehX, s.bokehY)
+        GLES20.glUniform1f(uMaskInvertLoc, if (s.maskTarget == MaskTarget.BACKGROUND) 1f else 0f)
+        GLES20.glUniform1f(uMaskExposureLoc, s.maskExposure / 100f)
+        GLES20.glUniform1f(uMaskContrastLoc, s.maskContrast / 100f)
+        GLES20.glUniform1f(uMaskSaturationLoc, s.maskSaturation / 100f)
+        GLES20.glUniform1f(uMaskWarmthLoc, s.maskWarmth / 100f)
 
         vertexBuffer.position(0)
         GLES20.glEnableVertexAttribArray(aPositionLoc)
@@ -3114,6 +3177,142 @@ fun ZxGradeApp() {
                             )
                         }
 
+                        EditorTab.MASK -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    MaskTarget.values().forEach { t ->
+                                        val active = editState.maskTarget == t
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (active) AccentCrimson else BgChip)
+                                                .border(1.dp, if (active) AccentCrimson else BorderLine, RoundedCornerShape(8.dp))
+                                                .clickable { editState = editState.copy(maskTarget = t) }
+                                                .padding(vertical = 7.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = t.label,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (active) Color(0xFF0A0A0C) else TextInk
+                                            )
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val bmp = sourceBitmap ?: return@OutlinedButton
+                                            isSegmenting = true
+                                            segmentSubjectMask(
+                                                bitmap = bmp,
+                                                onResult = { mask ->
+                                                    subjectMask = mask
+                                                    isSegmenting = false
+                                                    bannerState = ExportBannerState("Mask AI siap", "Geser slider untuk atur ${editState.maskTarget.label}")
+                                                },
+                                                onError = { msg ->
+                                                    isSegmenting = false
+                                                    bannerState = ExportBannerState("Mask gagal", msg, isError = true)
+                                                }
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                        modifier = Modifier.weight(1.2f)
+                                    ) {
+                                        Text(
+                                            text = if (isSegmenting) "Deteksi..." else if (subjectMask != null) "Deteksi Ulang" else "Deteksi AI",
+                                            fontSize = 11.sp,
+                                            color = TextInk
+                                        )
+                                    }
+                                }
+
+                                if (subjectMask == null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(BgChip)
+                                            .border(1.dp, BorderLine, RoundedCornerShape(10.dp))
+                                            .padding(vertical = 14.dp, horizontal = 12.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "Ketuk 'Deteksi AI' untuk membuat mask Subjek & Latar otomatis.",
+                                            fontSize = 11.sp,
+                                            color = TextMuted
+                                        )
+                                    }
+                                } else {
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                            Text("Cahaya (${editState.maskTarget.label})", fontSize = 10.sp, color = TextMuted)
+                                            Text("${editState.maskExposure.roundToInt()}", fontSize = 10.sp, color = TextInk)
+                                        }
+                                        Slider(
+                                            value = editState.maskExposure,
+                                            onValueChange = { editState = editState.copy(maskExposure = it) },
+                                            valueRange = -100f..100f,
+                                            colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine),
+                                            modifier = Modifier.height(24.dp)
+                                        )
+                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                            Text("Kontras", fontSize = 10.sp, color = TextMuted)
+                                            Text("${editState.maskContrast.roundToInt()}", fontSize = 10.sp, color = TextInk)
+                                        }
+                                        Slider(
+                                            value = editState.maskContrast,
+                                            onValueChange = { editState = editState.copy(maskContrast = it) },
+                                            valueRange = -100f..100f,
+                                            colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine),
+                                            modifier = Modifier.height(24.dp)
+                                        )
+                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                            Text("Saturasi", fontSize = 10.sp, color = TextMuted)
+                                            Text("${editState.maskSaturation.roundToInt()}", fontSize = 10.sp, color = TextInk)
+                                        }
+                                        Slider(
+                                            value = editState.maskSaturation,
+                                            onValueChange = { editState = editState.copy(maskSaturation = it) },
+                                            valueRange = -100f..100f,
+                                            colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine),
+                                            modifier = Modifier.height(24.dp)
+                                        )
+                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                            Text("Suhu Warna (Warmth)", fontSize = 10.sp, color = TextMuted)
+                                            Text("${editState.maskWarmth.roundToInt()}", fontSize = 10.sp, color = TextInk)
+                                        }
+                                        Slider(
+                                            value = editState.maskWarmth,
+                                            onValueChange = { editState = editState.copy(maskWarmth = it) },
+                                            valueRange = -100f..100f,
+                                            colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine),
+                                            modifier = Modifier.height(24.dp)
+                                        )
+                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                            Text(
+                                                text = "Reset Mask",
+                                                fontSize = 10.sp,
+                                                color = TextMuted,
+                                                modifier = Modifier
+                                                    .clickable {
+                                                        editState = editState.copy(
+                                                            maskExposure = 0f,
+                                                            maskContrast = 0f,
+                                                            maskSaturation = 0f,
+                                                            maskWarmth = 0f
+                                                        )
+                                                    }
+                                                    .padding(top = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         EditorTab.PRESET -> {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -3938,12 +4137,21 @@ private fun configureTextureViewTransform(view: TextureView, bufW: Int, bufH: In
     view.setTransform(matrix)
 }
 
-private enum class CamWbPreset(val label: String, val awbMode: Int) {
-    AUTO("AWB", CameraMetadata.CONTROL_AWB_MODE_AUTO),
-    DAY("5500K", CameraMetadata.CONTROL_AWB_MODE_DAYLIGHT),
-    CLOUD("6500K", CameraMetadata.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT),
-    TUNG("3200K", CameraMetadata.CONTROL_AWB_MODE_INCANDESCENT),
-    FLUO("4000K", CameraMetadata.CONTROL_AWB_MODE_FLUORESCENT)
+private enum class CamWbPreset(val label: String, val kelvin: Int?) {
+    AUTO("AWB", null),
+    K3000("3000K", 3000),
+    K4000("4000K", 4000),
+    K5000("5000K", 5000),
+    K6000("6000K", 6000),
+    K7000("7000K", 7000)
+}
+
+private fun kelvinToRggbGains(kelvin: Int): RggbChannelVector {
+    // Smooth monotonic curve: 3000K cooler blue, 5000K neutral, 7000K warmer amber
+    val t = ((kelvin.coerceIn(2500, 8500) - 5000f) / 2500f)
+    val r = (1.60f + t * 0.45f).coerceIn(1.0f, 2.6f)
+    val b = (1.60f - t * 0.48f).coerceIn(1.0f, 2.6f)
+    return RggbChannelVector(r, 1.0f, 1.0f, b)
 }
 
 @SuppressLint("MissingPermission")
@@ -4012,7 +4220,14 @@ private fun ZxManualCameraScreen(
 
     fun applyRequestParams(builder: CaptureRequest.Builder) {
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
-        builder.set(CaptureRequest.CONTROL_AWB_MODE, wbPreset.awbMode)
+        val manualK = wbPreset.kelvin
+        if (manualK == null) {
+            builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+        } else {
+            builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
+            builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+            builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, kelvinToRggbGains(manualK))
+        }
         if (manualAe) {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
             val iso = isoRange?.let { isoValue.roundToInt().coerceIn(it.lower, it.upper) } ?: 200
