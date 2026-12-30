@@ -2178,8 +2178,6 @@ private fun ColorWheelPicker(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
-
 private const val ZX_VERSION_LABEL = "v1.5.5-beta"
 private const val ZX_DEVELOPER_LABEL = "Developer by zx-image"
 private const val ZX_GMAIL_CONTACT = "jek31570000@gmail.com"
@@ -2271,6 +2269,7 @@ private fun ZxMenuDrawer(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ZxGradeApp() {
     val context = LocalContext.current
