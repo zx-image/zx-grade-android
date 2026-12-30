@@ -1,6 +1,7 @@
 package com.zx.grade
 
 import android.content.ContentValues
+import android.widget.Toast
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -2178,6 +2179,98 @@ private fun ColorWheelPicker(
 }
 
 @OptIn(ExperimentalFoundationApi::class)
+
+private const val ZX_VERSION_LABEL = "v1.5.5-beta"
+private const val ZX_DEVELOPER_LABEL = "Developer by zx-image"
+private const val ZX_GMAIL_CONTACT = "jek31570000@gmail.com"
+private const val ZX_INSTAGRAM_URL = "https://www.instagram.com/z.e.x.l.l.y?lqvp=eTlvbHEwaDMwYWx6"
+private const val ZX_TIKTOK_URL = "https://www.tiktok.com/@zx.image?_r=1&_t=ZS-9CeqbZXp2NY"
+
+private fun copyZxText(context: Context, label: String, value: String) {
+    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    cb.setPrimaryClip(ClipData.newPlainText(label, value))
+    Toast.makeText(context, "$label disalin", Toast.LENGTH_SHORT).show()
+}
+
+@Composable
+private fun ZxMenuDrawer(
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0xFF161618))
+                .border(1.dp, Color(0xFF2E2E32), RoundedCornerShape(16.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column {
+                    Text("ZX Grade", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextInk)
+                    Text("$ZX_VERSION_LABEL · $ZX_DEVELOPER_LABEL", fontSize = 11.sp, color = TextMuted)
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF222226))
+                        .clickable { onDismiss() }
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Text("Tutup", fontSize = 11.sp, color = TextInk)
+                }
+            }
+
+            HorizontalDivider(color = Color(0xFF2A2A2E))
+
+            @Composable
+            fun ContactCard(title: String, subtitle: String, copyLabel: String, copyValue: String) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF1E1E22))
+                        .border(1.dp, Color(0xFF2E2E32), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(title, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextInk)
+                        Text(subtitle, fontSize = 11.sp, color = TextMuted, maxLines = 1)
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(0xFF2B2B30))
+                            .border(1.dp, Color(0xFF3E3E45), RoundedCornerShape(8.dp))
+                            .clickable { copyZxText(context, copyLabel, copyValue) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text("Salin", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = TextInk)
+                    }
+                }
+            }
+
+            ContactCard("Gmail (Keluhan & Bug)", ZX_GMAIL_CONTACT, "Gmail", ZX_GMAIL_CONTACT)
+            ContactCard("Instagram", "@z.e.x.l.l.y", "Link Instagram", ZX_INSTAGRAM_URL)
+            ContactCard("TikTok", "@zx.image", "Link TikTok", ZX_TIKTOK_URL)
+
+            Text(
+                text = "Build 29 · Editor Foto Lokal (Resolusi Asli)",
+                fontSize = 10.sp,
+                color = TextMuted
+            )
+        }
+    }
+}
+
 @Composable
 fun ZxGradeApp() {
     val context = LocalContext.current
@@ -2224,6 +2317,7 @@ fun ZxGradeApp() {
     var isSegmenting by remember { mutableStateOf(false) }
 
     var showExportDialog by remember { mutableStateOf(false) }
+    var showMenuDrawer by remember { mutableStateOf(false) }
     var selectedFormat by remember { mutableStateOf(ExportFormat.JPG) }
     var selectedQuality by remember { mutableStateOf(90) }
     var isExporting by remember { mutableStateOf(false) }
@@ -2432,6 +2526,18 @@ fun ZxGradeApp() {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (!inEditor) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(BgChip)
+                                .border(1.dp, BorderLine, RoundedCornerShape(8.dp))
+                                .clickable { showMenuDrawer = true }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        ) {
+                            Text("≡", fontSize = 14.sp, color = TextInk, fontWeight = FontWeight.Bold)
+                        }
+                    }
                     if (inEditor) {
                         Box(
                             modifier = Modifier
@@ -3845,7 +3951,12 @@ fun ZxGradeApp() {
             )
         }
 
-        // Export Settings Dialog
+        // Menu Drawer (v1.5.5-beta)
+        if (showMenuDrawer) {
+            ZxMenuDrawer(onDismiss = { showMenuDrawer = false })
+        }
+
+        // Export Settings Dialog (v1.5.5-beta: Resolusi Asli, JPEG/PNG/WebP, 100/90/80%)
         if (showExportDialog && fullBitmap != null) {
             val currentBitmap = fullBitmap!!
             Dialog(onDismissRequest = { showExportDialog = false }) {
@@ -3855,66 +3966,88 @@ fun ZxGradeApp() {
                         .clip(RoundedCornerShape(16.dp))
                         .background(BgSurface)
                         .border(1.dp, BorderLine, RoundedCornerShape(16.dp))
-                        .padding(18.dp)
+                        .padding(16.dp)
                 ) {
-                    Text("Ekspor ke Galeri", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextInk)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text("Sumber: ${currentBitmap.width} × ${currentBitmap.height} px", fontSize = 12.sp, color = TextMuted)
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Text("Ekspor Foto", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextInk)
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        "Resolusi Asli: ${currentBitmap.width} × ${currentBitmap.height} px",
+                        fontSize = 11.sp,
+                        color = TextMuted
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
 
-                    Text("Format file", fontSize = 12.sp, color = TextMuted)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ExportFormat.values().forEach { fmt ->
+                    Text("Format file", fontSize = 11.sp, color = TextMuted)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(ExportFormat.JPEG, ExportFormat.PNG, ExportFormat.WEBP).forEach { fmt ->
                             val active = fmt == selectedFormat
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(RoundedCornerShape(9.dp))
                                     .background(if (active) Color(0xFF2D2D36) else BgChip)
-                                    .border(1.dp, if (active) BorderActive else BorderLine, RoundedCornerShape(10.dp))
+                                    .border(1.dp, if (active) BorderActive else BorderLine, RoundedCornerShape(9.dp))
                                     .clickable { selectedFormat = fmt }
-                                    .padding(vertical = 10.dp),
+                                    .padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(fmt.label, fontSize = 13.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = if (active) TextInk else TextMuted)
+                                Text(
+                                    fmt.label,
+                                    fontSize = 11.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (active) TextInk else TextMuted
+                                )
                             }
                         }
                     }
 
-                    if (selectedFormat != ExportFormat.PNG) {
-                        Spacer(modifier = Modifier.height(14.dp))
-                        Text("Kualitas kompresi", fontSize = 12.sp, color = TextMuted)
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf(80, 90, 100).forEach { q ->
+                    if (selectedFormat == ExportFormat.JPEG || selectedFormat == ExportFormat.JPG) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Text("Kualitas JPEG", fontSize = 11.sp, color = TextMuted)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(100, 90, 80).forEach { q ->
                                 val active = q == selectedQuality
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .clip(RoundedCornerShape(9.dp))
                                         .background(if (active) Color(0xFF2D2D36) else BgChip)
-                                        .border(1.dp, if (active) BorderActive else BorderLine, RoundedCornerShape(10.dp))
+                                        .border(1.dp, if (active) BorderActive else BorderLine, RoundedCornerShape(9.dp))
                                         .clickable { selectedQuality = q }
-                                        .padding(vertical = 10.dp),
+                                        .padding(vertical = 8.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text("$q%", fontSize = 13.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = if (active) TextInk else TextMuted)
+                                    Text(
+                                        "$q%",
+                                        fontSize = 11.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (active) TextInk else TextMuted
+                                    )
                                 }
                             }
                         }
                     } else {
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text("PNG disimpan tanpa kompresi (lossless).", fontSize = 11.sp, color = TextMuted)
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            "${selectedFormat.label} disimpan dengan kualitas asli penuh.",
+                            fontSize = 10.sp,
+                            color = TextMuted
+                        )
                     }
 
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text("Lokasi: Pictures/ZXGrade", fontSize = 11.sp, color = TextMuted)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text("Lokasi: Pictures/ZXGrade", fontSize = 10.sp, color = TextMuted)
 
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedButton(onClick = { showExportDialog = false }, shape = RoundedCornerShape(10.dp), modifier = Modifier.weight(1f)) {
-                            Text("Batal", fontSize = 13.sp, color = TextInk)
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { showExportDialog = false },
+                            shape = RoundedCornerShape(9.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Batal", fontSize = 11.sp, color = TextInk)
                         }
                         Button(
                             onClick = {
@@ -3936,154 +4069,15 @@ fun ZxGradeApp() {
                                     }
                                 }
                             },
-                            shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
-                            modifier = Modifier.weight(1f)
-                        ) { Text("Ekspor", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A0A0C)) }
-                    }
-                }
-            }
-        }
-
-        // Save Preset Dialog
-        if (showSavePresetDialog) {
-            Dialog(onDismissRequest = { showSavePresetDialog = false }) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(BgSurface)
-                        .border(1.dp, BorderLine, RoundedCornerShape(16.dp))
-                        .padding(18.dp)
-                ) {
-                    Text("Simpan Preset", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextInk)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text("Simpan seluruh setelan warna, HSL, wheel, dan detail saat ini.", fontSize = 11.sp, color = TextMuted)
-                    Spacer(modifier = Modifier.height(12.dp))
-                    OutlinedTextField(
-                        value = presetNameInput,
-                        onValueChange = { presetNameInput = it },
-                        label = { Text("Nama preset", fontSize = 11.sp) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        OutlinedButton(onClick = { showSavePresetDialog = false }, shape = RoundedCornerShape(10.dp), modifier = Modifier.weight(1f)) {
-                            Text("Batal", fontSize = 13.sp, color = TextInk)
-                        }
-                        Button(
-                            onClick = {
-                                val saved = savePreset(context, presetNameInput, editState)
-                                presets = listPresets(context)
-                                showSavePresetDialog = false
-                                bannerState = ExportBannerState("Preset disimpan", saved.name)
-                            },
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(9.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text("Simpan", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A0A0C))
+                            Text("Ekspor", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A0A0C))
                         }
                     }
                 }
             }
-        }
-
-        // Share Preset QR Dialog
-        if (qrPresetToShare != null) {
-            val targetPreset = qrPresetToShare!!
-            val payload = remember(targetPreset.id) { encodePresetPayload(targetPreset) }
-            val brandLogoBmp = remember { BitmapFactory.decodeResource(context.resources, R.drawable.zx_logo) }
-            val qrBmp = remember(payload, targetPreset.name) { generateQrBitmap(payload, 560, targetPreset.name, brandLogoBmp) }
-            Dialog(onDismissRequest = { qrPresetToShare = null }) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(BgSurface)
-                        .border(1.dp, BorderLine, RoundedCornerShape(16.dp))
-                        .padding(18.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text(targetPreset.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextInk)
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text("Scan pakai fitur 'Scan QR' di ZX Grade", fontSize = 11.sp, color = TextMuted)
-                    Spacer(modifier = Modifier.height(14.dp))
-                    if (qrBmp != null) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 8.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color.White),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Image(
-                                bitmap = qrBmp.asImageBitmap(),
-                                contentDescription = "QR Preset",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                    } else {
-                        Text("Preset terlalu panjang untuk QR code. Gunakan tombol File (.zxg.json).", fontSize = 11.sp, color = TextMuted)
-                    }
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                cm.setPrimaryClip(ClipData.newPlainText("ZXGrade Preset", payload))
-                                bannerState = ExportBannerState("Kode preset disalin", targetPreset.name)
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Salin Kode", fontSize = 11.sp, color = TextInk)
-                        }
-                        if (qrBmp != null) {
-                            Button(
-                                onClick = {
-                                    val ok = saveQrToGallery(context, qrBmp, targetPreset.name)
-                                    qrPresetToShare = null
-                                    bannerState = if (ok) {
-                                        ExportBannerState("QR disimpan", "Pictures/ZXGrade/QR")
-                                    } else {
-                                        ExportBannerState("Gagal simpan QR", "Coba lagi", isError = true)
-                                    }
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
-                                modifier = Modifier.weight(1f)
-                            ) {
-                                Text("Simpan QR", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A0A0C))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Studio opening splash animation (single-stage seamless with Theme.ZXGrade)
-        if (showSplash) {
-            ZxSplashOverlay(onFinished = { showSplash = false })
-        }
-
-        // Manual Camera2 overlay (JPG & DNG directly into internal Vault!)
-        if (showCamera) {
-            ZxManualCameraScreen(
-                onClose = { showCamera = false },
-                onCaptured = { savedId, isRaw ->
-                    vaultPhotos = listVaultPhotos(context)
-                    showCamera = false
-                    val tag = if (isRaw) "DNG (RAW)" else "JPG"
-                    bannerState = ExportBannerState("Foto $tag disimpan ke Koleksi", "Ketuk foto untuk mulai mengedit ($savedId)")
-                },
-                onError = { msg ->
-                    bannerState = ExportBannerState("Kamera", msg, isError = true)
-                }
-            )
         }
 
         // Processing overlay (Export or AI Erase)
