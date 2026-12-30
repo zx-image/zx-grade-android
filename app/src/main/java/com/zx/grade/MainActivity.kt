@@ -3215,9 +3215,8 @@ fun ZxGradeApp() {
                                             val bmp = fullBitmap ?: return@OutlinedButton
                                             isSegmenting = true
                                             runSubjectSegmentation(
-                                                context = context,
                                                 bitmap = bmp,
-                                                onResult = { mask ->
+                                                onSuccess = { mask ->
                                                     subjectMaskBitmap = mask
                                                     glRenderer.setSubjectMaskBitmap(mask)
                                                     isSegmenting = false
