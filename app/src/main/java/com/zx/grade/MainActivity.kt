@@ -36,8 +36,14 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -60,6 +66,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -109,10 +116,11 @@ private val BgCanvas = Color(0xFF0B0B0D)
 private val BgSurface = Color(0xFF141418)
 private val BgChip = Color(0xFF1F1F26)
 private val BorderLine = Color(0xFF292931)
+private val BorderActive = Color(0xFF52525E)
 private val TextInk = Color(0xFFF2F2F5)
 private val TextMuted = Color(0xFF9696A2)
 private val AccentCrimson = Color(0xFFB31E2D)
-private val AccentCrimsonSoft = Color(0xFF8C1824)
+private val AccentCrimsonSoft = Color(0xFF2B2B33)
 private val AccentGreen = Color(0xFF2F855A)
 
 private enum class EditorTab(val label: String) {
@@ -216,6 +224,7 @@ private data class VaultPhoto(
     val imageFile: File,
     val thumbFile: File,
     val metaFile: File,
+    val maskFile: File,
     val createdAt: Long
 )
 
@@ -441,6 +450,7 @@ private fun listVaultPhotos(context: Context): List<VaultPhoto> {
                 imageFile = file,
                 thumbFile = File(dir, "${id}_thumb.jpg"),
                 metaFile = File(dir, "${id}.json"),
+                maskFile = File(dir, "${id}_mask.png"),
                 createdAt = file.lastModified()
             )
         }
@@ -452,12 +462,14 @@ private fun savePhotoToVault(
     context: Context,
     id: String,
     bitmap: Bitmap,
-    editState: EditState
+    editState: EditState,
+    subjectMask: Bitmap? = null
 ): VaultPhoto {
     val dir = getVaultDir(context)
     val imageFile = File(dir, "${id}.jpg")
     val thumbFile = File(dir, "${id}_thumb.jpg")
     val metaFile = File(dir, "${id}.json")
+    val maskFile = File(dir, "${id}_mask.png")
 
     FileOutputStream(imageFile).use { out ->
         bitmap.compress(Bitmap.CompressFormat.JPEG, 96, out)
@@ -468,18 +480,29 @@ private fun savePhotoToVault(
     }
     if (thumb !== bitmap) thumb.recycle()
     metaFile.writeText(editState.toJson())
+    if (subjectMask != null && !subjectMask.isRecycled) {
+        FileOutputStream(maskFile).use { out ->
+            subjectMask.compress(Bitmap.CompressFormat.PNG, 100, out)
+        }
+    }
 
-    return VaultPhoto(id, imageFile, thumbFile, metaFile, System.currentTimeMillis())
+    return VaultPhoto(id, imageFile, thumbFile, metaFile, maskFile, System.currentTimeMillis())
 }
 
-private fun updateVaultMeta(photo: VaultPhoto, state: EditState) {
+private fun updateVaultMeta(photo: VaultPhoto, state: EditState, subjectMask: Bitmap? = null) {
     photo.metaFile.writeText(state.toJson())
+    if (subjectMask != null && !subjectMask.isRecycled) {
+        FileOutputStream(photo.maskFile).use { out ->
+            subjectMask.compress(Bitmap.CompressFormat.PNG, 100, out)
+        }
+    }
 }
 
 private fun deleteVaultPhoto(photo: VaultPhoto) {
     photo.imageFile.delete()
     photo.thumbFile.delete()
     photo.metaFile.delete()
+    photo.maskFile.delete()
 }
 
 private fun formatShortDate(millis: Long): String {
@@ -1059,6 +1082,21 @@ private fun runSubjectSegmentation(
     }
 }
 
+private fun interpolateBrushPoints(
+    from: Offset,
+    to: Offset,
+    radiusNorm: Float
+): List<Pair<Offset, Float>> {
+    val dist = hypot(to.x - from.x, to.y - from.y)
+    val step = max(0.004f, radiusNorm * 0.28f)
+    if (dist <= step) return listOf(to to radiusNorm)
+    val count = (dist / step).roundToInt().coerceIn(1, 40)
+    return (1..count).map { i ->
+        val t = i.toFloat() / count.toFloat()
+        Offset(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t) to radiusNorm
+    }
+}
+
 private fun applySpotErase(source: Bitmap, maskPoints: List<Pair<Offset, Float>>): Bitmap {
     val w = source.width
     val h = source.height
@@ -1604,9 +1642,14 @@ fun ZxGradeApp() {
     var activeWheel by remember { mutableStateOf(WheelTarget.MIDTONES) }
     var showOriginal by remember { mutableStateOf(false) }
 
+    // Zoom & pan state
+    var zoomScale by remember { mutableStateOf(1f) }
+    var panOffset by remember { mutableStateOf(Offset.Zero) }
+
     // Erase brush state
     var eraseMaskPoints by remember { mutableStateOf<List<Pair<Offset, Float>>>(emptyList()) }
     var brushSizeNorm by remember { mutableStateOf(0.055f) }
+    var activeBrushCursor by remember { mutableStateOf<Offset?>(null) }
     var canvasBoxSize by remember { mutableStateOf(IntSize(1, 1)) }
     var isProcessingAi by remember { mutableStateOf(false) }
     var aiProgressText by remember { mutableStateOf("Memproses...") }
@@ -1627,7 +1670,7 @@ fun ZxGradeApp() {
     val eraseModeActive = inEditor && activeTab == EditorTab.AI && activeAiTool == AiTool.ERASE
 
     BackHandler(enabled = inEditor) {
-        activeVaultPhoto?.let { updateVaultMeta(it, editState) }
+        activeVaultPhoto?.let { updateVaultMeta(it, editState, subjectMaskBitmap) }
         fullBitmap = null
         undoBitmap = null
         previewSource = null
@@ -1635,6 +1678,9 @@ fun ZxGradeApp() {
         activeVaultPhoto = null
         eraseMaskPoints = emptyList()
         subjectMaskBitmap = null
+        zoomScale = 1f
+        panOffset = Offset.Zero
+        activeBrushCursor = null
         glRenderer.setSubjectMaskBitmap(null)
         vaultPhotos = listVaultPhotos(context)
     }
@@ -1669,6 +1715,9 @@ fun ZxGradeApp() {
             val savedState = withContext(Dispatchers.IO) {
                 if (vp.metaFile.exists()) EditState.fromJson(vp.metaFile.readText()) else EditState()
             }
+            val savedMask = withContext(Dispatchers.IO) {
+                if (vp.maskFile.exists()) BitmapFactory.decodeFile(vp.maskFile.absolutePath) else null
+            }
             val prev = makePreviewBitmap(loaded, 1280)
             activeVaultPhoto = vp
             fullBitmap = loaded
@@ -1679,8 +1728,11 @@ fun ZxGradeApp() {
             detectedExifRot = 0
             showOriginal = false
             eraseMaskPoints = emptyList()
-            subjectMaskBitmap = null
-            glRenderer.setSubjectMaskBitmap(null)
+            subjectMaskBitmap = savedMask
+            zoomScale = 1f
+            panOffset = Offset.Zero
+            activeBrushCursor = null
+            glRenderer.setSubjectMaskBitmap(savedMask)
             glRenderer.setBitmap(prev)
             glRenderer.editState = savedState
             glRenderer.bypass = false
@@ -1713,6 +1765,9 @@ fun ZxGradeApp() {
                     showOriginal = false
                     eraseMaskPoints = emptyList()
                     subjectMaskBitmap = null
+                    zoomScale = 1f
+                    panOffset = Offset.Zero
+                    activeBrushCursor = null
                     glRenderer.setSubjectMaskBitmap(null)
                     glRenderer.setBitmap(prev)
                     glRenderer.editState = EditState()
@@ -1755,7 +1810,7 @@ fun ZxGradeApp() {
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(BgChip)
                                 .clickable {
-                                    activeVaultPhoto?.let { updateVaultMeta(it, editState) }
+                                    activeVaultPhoto?.let { updateVaultMeta(it, editState, subjectMaskBitmap) }
                                     fullBitmap = null
                                     undoBitmap = null
                                     previewSource = null
@@ -1795,7 +1850,7 @@ fun ZxGradeApp() {
                                 if (vp != null && fullBitmap != null) {
                                     scope.launch {
                                         withContext(Dispatchers.IO) {
-                                            savePhotoToVault(context, vp.id, fullBitmap!!, editState)
+                                            savePhotoToVault(context, vp.id, fullBitmap!!, editState, subjectMaskBitmap)
                                         }
                                         vaultPhotos = listVaultPhotos(context)
                                         bannerState = ExportBannerState(
@@ -1944,93 +1999,197 @@ fun ZxGradeApp() {
                         .onSizeChanged { canvasBoxSize = it },
                     contentAlignment = Alignment.Center
                 ) {
-                    AndroidView(
-                        factory = { ctx ->
-                            GLSurfaceView(ctx).apply {
-                                setEGLContextClientVersion(2)
-                                setRenderer(glRenderer)
-                                renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
-                                glSurfaceView = this
-                                geomPreview?.let { glRenderer.setBitmap(it) }
-                                requestRender()
-                            }
-                        },
-                        update = { view ->
-                            glSurfaceView = view
-                            glRenderer.editState = editState
-                            glRenderer.bypass = showOriginal
-                            view.requestRender()
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
-
-                    // Interactive touch overlay for AI Bokeh Focus (RADIAL mode only) or AI Erase Brush (letterbox-accurate!)
                     val refBmpForFit = geomPreview ?: previewSource
                     val imgWForFit = refBmpForFit?.width ?: 1
                     val imgHForFit = refBmpForFit?.height ?: 1
 
-                    if (activeTab == EditorTab.AI && activeAiTool == AiTool.BOKEH && editState.bokehMode == BokehMode.RADIAL && editState.bokehStrength > 0f) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .pointerInput(imgWForFit, imgHForFit) {
-                                    detectTapGestures { offset ->
-                                        val fit = computeFitRect(canvasBoxSize.width.toFloat(), canvasBoxSize.height.toFloat(), imgWForFit, imgHForFit)
-                                        val nx = ((offset.x - fit.left) / max(1f, fit.width)).coerceIn(0.05f, 0.95f)
-                                        val ny = ((offset.y - fit.top) / max(1f, fit.height)).coerceIn(0.05f, 0.95f)
-                                        editState = editState.copy(bokehX = nx, bokehY = ny)
-                                    }
+                    fun screenToContent(pt: Offset): Offset {
+                        val cw = canvasBoxSize.width.toFloat() / 2f
+                        val ch = canvasBoxSize.height.toFloat() / 2f
+                        val s = zoomScale.coerceAtLeast(1f)
+                        return Offset(
+                            (pt.x - cw - panOffset.x) / s + cw,
+                            (pt.y - ch - panOffset.y) / s + ch
+                        )
+                    }
+
+                    fun clampPan(offset: Offset, scale: Float): Offset {
+                        val maxX = (canvasBoxSize.width * (scale - 1f)) / 2f
+                        val maxY = (canvasBoxSize.height * (scale - 1f)) / 2f
+                        return Offset(
+                            offset.x.coerceIn(-maxX, maxX),
+                            offset.y.coerceIn(-maxY, maxY)
+                        )
+                    }
+
+                    // Zoomed/panned visual container
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = zoomScale
+                                scaleY = zoomScale
+                                translationX = panOffset.x
+                                translationY = panOffset.y
+                            }
+                    ) {
+                        AndroidView(
+                            factory = { ctx ->
+                                GLSurfaceView(ctx).apply {
+                                    setEGLContextClientVersion(2)
+                                    setRenderer(glRenderer)
+                                    renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
+                                    glSurfaceView = this
+                                    geomPreview?.let { glRenderer.setBitmap(it) }
+                                    requestRender()
                                 }
-                        ) {
+                            },
+                            update = { view ->
+                                glSurfaceView = view
+                                glRenderer.editState = editState
+                                glRenderer.bypass = showOriginal
+                                view.requestRender()
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+
+                        if (activeTab == EditorTab.AI && activeAiTool == AiTool.BOKEH && editState.bokehMode == BokehMode.RADIAL && editState.bokehStrength > 0f) {
                             Canvas(modifier = Modifier.fillMaxSize()) {
                                 val fit = computeFitRect(size.width, size.height, imgWForFit, imgHForFit)
                                 val cx = fit.left + editState.bokehX * fit.width
                                 val cy = fit.top + editState.bokehY * fit.height
                                 val rPx = (editState.bokehRadius / 100f) * min(fit.width, fit.height)
-                                drawCircle(color = Color.White.copy(alpha = 0.45f), radius = rPx, center = Offset(cx, cy), style = Stroke(width = 1.5.dp.toPx()))
-                                drawCircle(color = AccentCrimson, radius = 4.dp.toPx(), center = Offset(cx, cy))
+                                drawCircle(color = Color.White.copy(alpha = 0.45f), radius = rPx, center = Offset(cx, cy), style = Stroke(width = (1.5.dp.toPx() / zoomScale)))
+                                drawCircle(color = Color.White, radius = (4.dp.toPx() / zoomScale), center = Offset(cx, cy))
                             }
                         }
-                    }
 
-                    if (eraseModeActive) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .pointerInput(brushSizeNorm, imgWForFit, imgHForFit) {
-                                    detectDragGestures(
-                                        onDragStart = { offset ->
-                                            val fit = computeFitRect(canvasBoxSize.width.toFloat(), canvasBoxSize.height.toFloat(), imgWForFit, imgHForFit)
-                                            if (offset.x in fit.left..(fit.left + fit.width) && offset.y in fit.top..(fit.top + fit.height)) {
-                                                val nx = ((offset.x - fit.left) / max(1f, fit.width)).coerceIn(0f, 1f)
-                                                val ny = ((offset.y - fit.top) / max(1f, fit.height)).coerceIn(0f, 1f)
-                                                eraseMaskPoints = eraseMaskPoints + (Offset(nx, ny) to brushSizeNorm)
-                                            }
-                                        },
-                                        onDrag = { change, _ ->
-                                            change.consume()
-                                            val fit = computeFitRect(canvasBoxSize.width.toFloat(), canvasBoxSize.height.toFloat(), imgWForFit, imgHForFit)
-                                            val p = change.position
-                                            if (p.x in fit.left..(fit.left + fit.width) && p.y in fit.top..(fit.top + fit.height)) {
-                                                val nx = ((p.x - fit.left) / max(1f, fit.width)).coerceIn(0f, 1f)
-                                                val ny = ((p.y - fit.top) / max(1f, fit.height)).coerceIn(0f, 1f)
-                                                eraseMaskPoints = eraseMaskPoints + (Offset(nx, ny) to brushSizeNorm)
-                                            }
-                                        }
-                                    )
-                                }
-                        ) {
+                        if (eraseModeActive) {
                             Canvas(modifier = Modifier.fillMaxSize()) {
                                 val fit = computeFitRect(size.width, size.height, imgWForFit, imgHForFit)
                                 val minD = min(fit.width, fit.height)
+                                val brushPx = brushSizeNorm * minD
                                 for ((pt, rNorm) in eraseMaskPoints) {
                                     drawCircle(
-                                        color = AccentCrimson.copy(alpha = 0.45f),
+                                        color = AccentCrimson.copy(alpha = 0.42f),
                                         radius = rNorm * minD,
                                         center = Offset(fit.left + pt.x * fit.width, fit.top + pt.y * fit.height)
                                     )
                                 }
+                                // Brush size cursor indicator
+                                val cursor = activeBrushCursor
+                                if (cursor != null) {
+                                    drawCircle(
+                                        color = Color.White.copy(alpha = 0.85f),
+                                        radius = brushPx,
+                                        center = cursor,
+                                        style = Stroke(width = (1.5.dp.toPx() / zoomScale))
+                                    )
+                                }
                             }
+                        }
+                    }
+
+                    // Unified gesture layer: 2-finger pinch zoom/pan ALWAYS works; 1-finger paints in Erase mode or taps Bokeh focus
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(eraseModeActive, brushSizeNorm, imgWForFit, imgHForFit, activeTab, activeAiTool, editState.bokehMode, editState.bokehStrength) {
+                                if (eraseModeActive) {
+                                    awaitEachGesture {
+                                        val first = awaitFirstDown(requireUnconsumed = false)
+                                        var lastNorm: Offset? = null
+                                        var multiTouch = false
+
+                                        val fit0 = computeFitRect(canvasBoxSize.width.toFloat(), canvasBoxSize.height.toFloat(), imgWForFit, imgHForFit)
+                                        val c0 = screenToContent(first.position)
+                                        if (c0.x in fit0.left..(fit0.left + fit0.width) && c0.y in fit0.top..(fit0.top + fit0.height)) {
+                                            val n0 = Offset(
+                                                ((c0.x - fit0.left) / max(1f, fit0.width)).coerceIn(0f, 1f),
+                                                ((c0.y - fit0.top) / max(1f, fit0.height)).coerceIn(0f, 1f)
+                                            )
+                                            activeBrushCursor = c0
+                                            lastNorm = n0
+                                            eraseMaskPoints = eraseMaskPoints + (n0 to brushSizeNorm)
+                                        }
+
+                                        do {
+                                            val event = awaitPointerEvent()
+                                            val pressedCount = event.changes.count { it.pressed }
+                                            if (pressedCount >= 2) {
+                                                multiTouch = true
+                                                activeBrushCursor = null
+                                                val z = event.calculateZoom()
+                                                val p = event.calculatePan()
+                                                val newScale = (zoomScale * z).coerceIn(1f, 5f)
+                                                zoomScale = newScale
+                                                panOffset = if (newScale > 1.01f) clampPan(panOffset + p, newScale) else Offset.Zero
+                                                event.changes.forEach { it.consume() }
+                                            } else if (pressedCount == 1 && !multiTouch) {
+                                                val change = event.changes.first()
+                                                val fit = computeFitRect(canvasBoxSize.width.toFloat(), canvasBoxSize.height.toFloat(), imgWForFit, imgHForFit)
+                                                val cp = screenToContent(change.position)
+                                                if (cp.x in fit.left..(fit.left + fit.width) && cp.y in fit.top..(fit.top + fit.height)) {
+                                                    activeBrushCursor = cp
+                                                    val np = Offset(
+                                                        ((cp.x - fit.left) / max(1f, fit.width)).coerceIn(0f, 1f),
+                                                        ((cp.y - fit.top) / max(1f, fit.height)).coerceIn(0f, 1f)
+                                                    )
+                                                    val prev = lastNorm
+                                                    if (prev != null) {
+                                                        eraseMaskPoints = eraseMaskPoints + interpolateBrushPoints(prev, np, brushSizeNorm)
+                                                    } else {
+                                                        eraseMaskPoints = eraseMaskPoints + (np to brushSizeNorm)
+                                                    }
+                                                    lastNorm = np
+                                                }
+                                                change.consume()
+                                            }
+                                        } while (event.changes.any { it.pressed })
+                                        activeBrushCursor = null
+                                    }
+                                } else {
+                                    detectTransformGestures { _, pan, zoom, _ ->
+                                        val newScale = (zoomScale * zoom).coerceIn(1f, 5f)
+                                        zoomScale = newScale
+                                        panOffset = if (newScale > 1.01f) clampPan(panOffset + pan, newScale) else Offset.Zero
+                                    }
+                                }
+                            }
+                            .pointerInput(eraseModeActive, imgWForFit, imgHForFit, activeTab, activeAiTool, editState.bokehMode, editState.bokehStrength, zoomScale, panOffset) {
+                                if (!eraseModeActive && activeTab == EditorTab.AI && activeAiTool == AiTool.BOKEH && editState.bokehMode == BokehMode.RADIAL && editState.bokehStrength > 0f) {
+                                    detectTapGestures { offset ->
+                                        val fit = computeFitRect(canvasBoxSize.width.toFloat(), canvasBoxSize.height.toFloat(), imgWForFit, imgHForFit)
+                                        val cp = screenToContent(offset)
+                                        val nx = ((cp.x - fit.left) / max(1f, fit.width)).coerceIn(0.05f, 0.95f)
+                                        val ny = ((cp.y - fit.top) / max(1f, fit.height)).coerceIn(0.05f, 0.95f)
+                                        editState = editState.copy(bokehX = nx, bokehY = ny)
+                                    }
+                                }
+                            }
+                    )
+
+                    // Zoom badge (tap to reset zoom)
+                    if (zoomScale > 1.05f) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(10.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(BgCanvas.copy(alpha = 0.80f))
+                                .border(1.dp, BorderLine, RoundedCornerShape(8.dp))
+                                .clickable {
+                                    zoomScale = 1f
+                                    panOffset = Offset.Zero
+                                }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = String.format(Locale.US, "%.1fx · Reset", zoomScale),
+                                fontSize = 11.sp,
+                                color = TextInk,
+                                fontWeight = FontWeight.Medium
+                            )
                         }
                     }
 
@@ -2087,7 +2246,7 @@ fun ZxGradeApp() {
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(10.dp))
                                         .background(if (selected) AccentCrimsonSoft else BgChip)
-                                        .border(1.dp, if (selected) AccentCrimson else BorderLine, RoundedCornerShape(10.dp))
+                                        .border(1.dp, if (selected) BorderActive else BorderLine, RoundedCornerShape(10.dp))
                                         .clickable { activeTab = tab }
                                         .padding(horizontal = 10.dp, vertical = 6.dp)
                                 ) {
@@ -2142,10 +2301,10 @@ fun ZxGradeApp() {
                                         label = { Text(if (modified) "${param.label} •" else param.label, fontSize = 11.sp) },
                                         colors = FilterChipDefaults.filterChipColors(
                                             containerColor = BgChip, labelColor = TextMuted,
-                                            selectedContainerColor = AccentCrimson.copy(alpha = 0.22f), selectedLabelColor = TextInk
+                                            selectedContainerColor = Color(0xFF2D2D36), selectedLabelColor = TextInk
                                         ),
                                         border = FilterChipDefaults.filterChipBorder(
-                                            enabled = true, selected = selected, borderColor = BorderLine, selectedBorderColor = AccentCrimson
+                                            enabled = true, selected = selected, borderColor = BorderLine, selectedBorderColor = BorderActive
                                         )
                                     )
                                 }
@@ -2189,8 +2348,8 @@ fun ZxGradeApp() {
                                         modifier = Modifier
                                             .weight(1f)
                                             .clip(RoundedCornerShape(8.dp))
-                                            .background(if (active) AccentCrimson.copy(alpha = 0.22f) else BgChip)
-                                            .border(1.dp, if (active) AccentCrimson else BorderLine, RoundedCornerShape(8.dp))
+                                            .background(if (active) Color(0xFF2D2D36) else BgChip)
+                                            .border(1.dp, if (active) BorderActive else BorderLine, RoundedCornerShape(8.dp))
                                             .clickable { activeHslChannel = ch }
                                             .padding(vertical = 6.dp),
                                         contentAlignment = Alignment.Center
@@ -2237,8 +2396,8 @@ fun ZxGradeApp() {
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .clip(RoundedCornerShape(8.dp))
-                                                    .background(if (selected) AccentCrimson.copy(alpha = 0.22f) else BgChip)
-                                                    .border(1.dp, if (selected) AccentCrimson else BorderLine, RoundedCornerShape(8.dp))
+                                                    .background(if (selected) Color(0xFF2D2D36) else BgChip)
+                                                    .border(1.dp, if (selected) BorderActive else BorderLine, RoundedCornerShape(8.dp))
                                                     .clickable { activeWheel = wt }
                                                     .padding(horizontal = 10.dp, vertical = 6.dp)
                                             ) {
@@ -2338,8 +2497,8 @@ fun ZxGradeApp() {
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(8.dp))
-                                            .background(if (selected) AccentCrimson.copy(alpha = 0.22f) else BgChip)
-                                            .border(1.dp, if (selected) AccentCrimson else BorderLine, RoundedCornerShape(8.dp))
+                                            .background(if (selected) Color(0xFF2D2D36) else BgChip)
+                                            .border(1.dp, if (selected) BorderActive else BorderLine, RoundedCornerShape(8.dp))
                                             .clickable { editState = editState.copy(aspectPreset = preset) }
                                             .padding(horizontal = 10.dp, vertical = 6.dp)
                                     ) {
@@ -2415,8 +2574,8 @@ fun ZxGradeApp() {
                                         modifier = Modifier
                                             .weight(1f)
                                             .clip(RoundedCornerShape(8.dp))
-                                            .background(if (active) AccentCrimson.copy(alpha = 0.22f) else BgChip)
-                                            .border(1.dp, if (active) AccentCrimson else BorderLine, RoundedCornerShape(8.dp))
+                                            .background(if (active) Color(0xFF2D2D36) else BgChip)
+                                            .border(1.dp, if (active) BorderActive else BorderLine, RoundedCornerShape(8.dp))
                                             .clickable { activeAiTool = tool }
                                             .padding(vertical = 7.dp),
                                         contentAlignment = Alignment.Center
@@ -2437,7 +2596,7 @@ fun ZxGradeApp() {
                                                 .weight(1f)
                                                 .clip(RoundedCornerShape(8.dp))
                                                 .background(if (active) BgChip else Color.Transparent)
-                                                .border(1.dp, if (active) AccentCrimson else BorderLine, RoundedCornerShape(8.dp))
+                                                .border(1.dp, if (active) BorderActive else BorderLine, RoundedCornerShape(8.dp))
                                                 .clickable {
                                                     editState = editState.copy(bokehMode = bm)
                                                     if (bm == BokehMode.SUBJECT && subjectMaskBitmap == null && !isSegmenting) {
@@ -2449,6 +2608,7 @@ fun ZxGradeApp() {
                                                                 bitmap = src,
                                                                 onSuccess = { mask ->
                                                                     subjectMaskBitmap = mask
+                                                                    activeVaultPhoto?.let { vp -> updateVaultMeta(vp, editState, mask) }
                                                                     glRenderer.setSubjectMaskBitmap(mask)
                                                                     glSurfaceView?.requestRender()
                                                                     if (editState.bokehStrength < 1f) {
@@ -2498,6 +2658,7 @@ fun ZxGradeApp() {
                                                     bitmap = src,
                                                     onSuccess = { mask ->
                                                         subjectMaskBitmap = mask
+                                                        activeVaultPhoto?.let { vp -> updateVaultMeta(vp, editState, mask) }
                                                         glRenderer.setSubjectMaskBitmap(mask)
                                                         glSurfaceView?.requestRender()
                                                         if (editState.bokehStrength < 1f) {
@@ -2647,7 +2808,7 @@ fun ZxGradeApp() {
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
                         .background(BgSurface)
-                        .border(1.dp, if (banner.isError) AccentCrimson else AccentGreen, RoundedCornerShape(12.dp))
+                        .border(1.dp, BorderActive, RoundedCornerShape(12.dp))
                         .clickable { bannerState = null }
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -2712,8 +2873,8 @@ fun ZxGradeApp() {
                                 modifier = Modifier
                                     .weight(1f)
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(if (active) AccentCrimson.copy(alpha = 0.22f) else BgChip)
-                                    .border(1.dp, if (active) AccentCrimson else BorderLine, RoundedCornerShape(10.dp))
+                                    .background(if (active) Color(0xFF2D2D36) else BgChip)
+                                    .border(1.dp, if (active) BorderActive else BorderLine, RoundedCornerShape(10.dp))
                                     .clickable { selectedFormat = fmt }
                                     .padding(vertical = 10.dp),
                                 contentAlignment = Alignment.Center
@@ -2733,8 +2894,8 @@ fun ZxGradeApp() {
                                 modifier = Modifier
                                     .weight(1f)
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(if (active) AccentCrimson.copy(alpha = 0.22f) else BgChip)
-                                    .border(1.dp, if (active) AccentCrimson else BorderLine, RoundedCornerShape(10.dp))
+                                    .background(if (active) Color(0xFF2D2D36) else BgChip)
+                                    .border(1.dp, if (active) BorderActive else BorderLine, RoundedCornerShape(10.dp))
                                     .clickable { selectedQuality = q }
                                     .padding(vertical = 10.dp),
                                 contentAlignment = Alignment.Center
