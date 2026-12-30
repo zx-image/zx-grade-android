@@ -17,6 +17,15 @@ import android.opengl.GLUtils
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.util.Base64
+import android.content.ClipData
+import android.content.ClipboardManager
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.MultiFormatReader
+import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeWriter
 import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -129,6 +138,7 @@ private enum class EditorTab(val label: String) {
     WHEEL("Wheel"),
     DETAIL("Detail"),
     CROP("Rasio"),
+    PRESET("Preset"),
     AI("AI")
 }
 
@@ -184,9 +194,11 @@ private enum class AspectPreset(val label: String, val ratio: Float?) {
     CUSTOM("Custom", null)
 }
 
-private enum class ExportFormat(val label: String, val extension: String) {
-    JPG("JPG", "jpg"),
-    JPEG("JPEG", "jpeg")
+private enum class ExportFormat(val label: String, val extension: String, val mimeType: String) {
+    JPG("JPG", "jpg", "image/jpeg"),
+    JPEG("JPEG", "jpeg", "image/jpeg"),
+    PNG("PNG", "png", "image/png"),
+    WEBP("WebP", "webp", "image/webp")
 }
 
 private data class HslAdjustment(
@@ -529,6 +541,181 @@ private fun vaultTotalSizeText(photos: List<VaultPhoto>): String {
     else String.format(Locale.US, "%.0f KB", kb)
 }
 
+private data class ZxPreset(
+    val id: String,
+    val name: String,
+    val stateJson: String,
+    val file: File,
+    val createdAt: Long
+)
+
+private fun getPresetsDir(context: Context): File {
+    val dir = File(context.filesDir, "presets")
+    if (!dir.exists()) dir.mkdirs()
+    return dir
+}
+
+private fun listPresets(context: Context): List<ZxPreset> {
+    return getPresetsDir(context).listFiles()
+        ?.filter { it.isFile && it.name.endsWith(".json") }
+        ?.mapNotNull { f ->
+            try {
+                val o = JSONObject(f.readText())
+                ZxPreset(
+                    id = f.name.removeSuffix(".json"),
+                    name = o.optString("name", "Preset"),
+                    stateJson = o.optString("state", "{}"),
+                    file = f,
+                    createdAt = o.optLong("createdAt", f.lastModified())
+                )
+            } catch (_: Exception) { null }
+        }
+        ?.sortedByDescending { it.createdAt }
+        ?: emptyList()
+}
+
+private fun savePreset(context: Context, name: String, state: EditState, idOverride: String? = null): ZxPreset {
+    val id = idOverride ?: "p_${System.currentTimeMillis()}"
+    val file = File(getPresetsDir(context), "$id.json")
+    val cleanName = name.trim().ifEmpty { "Preset Baru" }.take(32)
+    val now = System.currentTimeMillis()
+    val payload = JSONObject().apply {
+        put("format", "ZXGradePreset")
+        put("version", 1)
+        put("name", cleanName)
+        put("createdAt", now)
+        put("state", state.toJson())
+    }
+    file.writeText(payload.toString())
+    return ZxPreset(id, cleanName, state.toJson(), file, now)
+}
+
+private fun deletePreset(preset: ZxPreset) {
+    preset.file.delete()
+}
+
+private fun encodePresetPayload(preset: ZxPreset): String {
+    val compact = JSONObject().apply {
+        put("n", preset.name)
+        put("s", JSONObject(preset.stateJson))
+    }.toString()
+    val b64 = Base64.encodeToString(compact.toByteArray(Charsets.UTF_8), Base64.URL_SAFE or Base64.NO_WRAP)
+    return "ZXG1:$b64"
+}
+
+private fun decodePresetPayload(raw: String): Pair<String, EditState>? {
+    return try {
+        val text = raw.trim()
+        if (text.startsWith("ZXG1:")) {
+            val decoded = String(Base64.decode(text.removePrefix("ZXG1:"), Base64.URL_SAFE), Charsets.UTF_8)
+            val o = JSONObject(decoded)
+            val name = o.optString("n", "Preset QR").ifBlank { "Preset QR" }
+            val stateStr = o.optJSONObject("s")?.toString() ?: return null
+            name to EditState.fromJson(stateStr)
+        } else {
+            val o = JSONObject(text)
+            val name = o.optString("name", o.optString("n", "Preset Impor")).ifBlank { "Preset Impor" }
+            val stateStr = when {
+                o.has("state") -> o.optString("state", "{}")
+                o.has("s") -> o.optJSONObject("s")?.toString() ?: "{}"
+                else -> text
+            }
+            name to EditState.fromJson(stateStr)
+        }
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun generateQrBitmap(content: String, sizePx: Int = 560): Bitmap? {
+    return try {
+        val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx)
+        val w = matrix.width
+        val h = matrix.height
+        val pixels = IntArray(w * h)
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                pixels[row + x] = if (matrix.get(x, y)) AndroidColor.BLACK else AndroidColor.WHITE
+            }
+        }
+        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(pixels, 0, w, 0, 0, w, h)
+        }
+    } catch (_: Exception) { null }
+}
+
+private fun decodeQrFromBitmap(bmp: Bitmap): String? {
+    return try {
+        val w = bmp.width
+        val h = bmp.height
+        val pixels = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+        val source = RGBLuminanceSource(w, h, pixels)
+        val binary = BinaryBitmap(HybridBinarizer(source))
+        MultiFormatReader().decode(binary).text
+    } catch (_: Exception) { null }
+}
+
+private fun saveQrToGallery(context: Context, qrBmp: Bitmap, presetName: String): Boolean {
+    return try {
+        val safeName = presetName.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(24)
+        val fileName = "ZXPreset_${safeName}_${System.currentTimeMillis()}.png"
+        val buffer = ByteArrayOutputStream()
+        qrBmp.compress(Bitmap.CompressFormat.PNG, 100, buffer)
+        val bytes = buffer.toByteArray()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/ZXGrade/QR")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+            context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return false
+            values.clear(); values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            context.contentResolver.update(uri, values, null, null)
+        } else {
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "ZXGrade/QR")
+            if (!dir.exists()) dir.mkdirs()
+            FileOutputStream(File(dir, fileName)).use { it.write(bytes) }
+        }
+        true
+    } catch (_: Exception) { false }
+}
+
+private fun savePresetFileToDownloads(context: Context, preset: ZxPreset): Boolean {
+    return try {
+        val safeName = preset.name.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(24)
+        val fileName = "ZXPreset_${safeName}.zxg.json"
+        val jsonContent = JSONObject().apply {
+            put("format", "ZXGradePreset")
+            put("version", 1)
+            put("name", preset.name)
+            put("createdAt", preset.createdAt)
+            put("state", preset.stateJson)
+        }.toString(2)
+        val bytes = jsonContent.toByteArray(Charsets.UTF_8)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "application/json")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "Documents/ZXGrade")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = context.contentResolver.insert(MediaStore.Files.getContentUri("external"), values) ?: return false
+            context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return false
+            values.clear(); values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            context.contentResolver.update(uri, values, null, null)
+        } else {
+            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "ZXGrade")
+            if (!dir.exists()) dir.mkdirs()
+            FileOutputStream(File(dir, fileName)).use { it.write(bytes) }
+        }
+        true
+    } catch (_: Exception) { false }
+}
+
 private fun formatShortDate(millis: Long): String {
     return SimpleDateFormat("dd MMM", Locale("id", "ID")).format(Date(millis))
 }
@@ -597,6 +784,17 @@ private fun TabVectorIcon(
                     lineTo(w * 0.72f, h * 0.90f)
                 }
                 drawPath(path2, color = tint, style = stroke)
+            }
+            EditorTab.PRESET -> {
+                val path = Path().apply {
+                    moveTo(w * 0.24f, h * 0.14f)
+                    lineTo(w * 0.76f, h * 0.14f)
+                    lineTo(w * 0.76f, h * 0.86f)
+                    lineTo(w * 0.50f, h * 0.66f)
+                    lineTo(w * 0.24f, h * 0.86f)
+                    close()
+                }
+                drawPath(path, color = tint, style = stroke)
             }
             EditorTab.AI -> {
                 val star = Path().apply {
@@ -1538,7 +1736,13 @@ private fun renderAndSaveImage(
         val output = applyFullPipeline(source, state, subjectMask)
         val outW = output.width; val outH = output.height
         val buffer = ByteArrayOutputStream()
-        output.compress(Bitmap.CompressFormat.JPEG, quality, buffer)
+        val compressFmt = when (format) {
+            ExportFormat.PNG -> Bitmap.CompressFormat.PNG
+            ExportFormat.WEBP -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) Bitmap.CompressFormat.WEBP_LOSSY else @Suppress("DEPRECATION") Bitmap.CompressFormat.WEBP
+            else -> Bitmap.CompressFormat.JPEG
+        }
+        val effectiveQuality = if (format == ExportFormat.PNG) 100 else quality
+        output.compress(compressFmt, effectiveQuality, buffer)
         val bytes = buffer.toByteArray()
         if (output !== source) output.recycle()
 
@@ -1546,7 +1750,7 @@ private fun renderAndSaveImage(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.MIME_TYPE, format.mimeType)
                 put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/ZXGrade")
                 put(MediaStore.Images.Media.IS_PENDING, 1)
             }
@@ -1651,6 +1855,10 @@ fun ZxGradeApp() {
     var activeVaultPhoto by remember { mutableStateOf<VaultPhoto?>(null) }
     var photoToDelete by remember { mutableStateOf<VaultPhoto?>(null) }
     var activeVaultFilter by remember { mutableStateOf(VaultFilter.ALL) }
+    var presets by remember { mutableStateOf(listPresets(context)) }
+    var showSavePresetDialog by remember { mutableStateOf(false) }
+    var presetNameInput by remember { mutableStateOf("") }
+    var qrPresetToShare by remember { mutableStateOf<ZxPreset?>(null) }
 
     var fullBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var undoBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -1811,6 +2019,51 @@ fun ZxGradeApp() {
         picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
     }
 
+    val qrPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    val bmp = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return@withContext null
+                    val raw = decodeQrFromBitmap(bmp) ?: return@withContext null
+                    decodePresetPayload(raw)
+                }
+                if (res != null) {
+                    val (pName, pState) = res
+                    savePreset(context, pName, pState)
+                    presets = listPresets(context)
+                    editState = pState
+                    bannerState = ExportBannerState("Preset QR diimpor", pName)
+                } else {
+                    bannerState = ExportBannerState("QR tidak terbaca", "Pastikan gambar berisi QR preset ZX Grade", isError = true)
+                }
+            }
+        }
+    }
+
+    val presetFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: return@withContext null
+                    decodePresetPayload(text)
+                }
+                if (res != null) {
+                    val (pName, pState) = res
+                    savePreset(context, pName, pState)
+                    presets = listPresets(context)
+                    editState = pState
+                    bannerState = ExportBannerState("File preset diimpor", pName)
+                } else {
+                    bannerState = ExportBannerState("File tidak valid", "Gunakan file .zxg.json dari ZX Grade", isError = true)
+                }
+            }
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize().background(BgCanvas)) {
         Column(
             modifier = Modifier
@@ -1852,10 +2105,10 @@ fun ZxGradeApp() {
                     Image(
                         painter = painterResource(id = R.drawable.zx_logo),
                         contentDescription = "ZX Logo",
-                        modifier = Modifier.height(18.dp),
+                        modifier = Modifier.height(16.dp),
                         contentScale = ContentScale.Fit
                     )
-                    Text("Grade", fontSize = 16.sp, color = TextMuted)
+                    Text("Grade", fontSize = 14.sp, color = TextMuted)
                 }
 
                 if (!inEditor) {
@@ -2680,6 +2933,132 @@ fun ZxGradeApp() {
                             )
                         }
 
+                        EditorTab.PRESET -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Button(
+                                        onClick = {
+                                            presetNameInput = ""
+                                            showSavePresetDialog = true
+                                        },
+                                        shape = RoundedCornerShape(8.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                        modifier = Modifier.weight(1.1f)
+                                    ) {
+                                        Text("+ Simpan", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A0A0C))
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            qrPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                        },
+                                        shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Scan QR", fontSize = 11.sp, color = TextInk)
+                                    }
+                                    OutlinedButton(
+                                        onClick = { presetFilePicker.launch(arrayOf("*/*")) },
+                                        shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Impor File", fontSize = 11.sp, color = TextInk)
+                                    }
+                                }
+
+                                if (presets.isEmpty()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(BgChip)
+                                            .border(1.dp, BorderLine, RoundedCornerShape(10.dp))
+                                            .padding(vertical = 18.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text("Belum ada preset tersimpan", fontSize = 11.sp, color = TextMuted)
+                                    }
+                                } else {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        presets.forEach { preset ->
+                                            Column(
+                                                modifier = Modifier
+                                                    .width(126.dp)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(BgChip)
+                                                    .border(1.dp, BorderLine, RoundedCornerShape(10.dp))
+                                                    .clickable {
+                                                        editState = EditState.fromJson(preset.stateJson)
+                                                        bannerState = ExportBannerState("Preset diterapkan", preset.name)
+                                                    }
+                                                    .padding(8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = preset.name,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = TextInk,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween
+                                                ) {
+                                                    Text(
+                                                        text = "QR",
+                                                        fontSize = 10.sp,
+                                                        color = TextInk,
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(4.dp))
+                                                            .background(Color(0xFF2B2B33))
+                                                            .clickable { qrPresetToShare = preset }
+                                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                    Text(
+                                                        text = "File",
+                                                        fontSize = 10.sp,
+                                                        color = TextMuted,
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(4.dp))
+                                                            .background(Color(0xFF23232A))
+                                                            .clickable {
+                                                                val ok = savePresetFileToDownloads(context, preset)
+                                                                bannerState = if (ok) {
+                                                                    ExportBannerState("File preset tersimpan", "Documents/ZXGrade")
+                                                                } else {
+                                                                    ExportBannerState("Gagal simpan file", "Coba lagi", isError = true)
+                                                                }
+                                                            }
+                                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                    Text(
+                                                        text = "×",
+                                                        fontSize = 12.sp,
+                                                        color = TextMuted,
+                                                        modifier = Modifier
+                                                            .clickable {
+                                                                deletePreset(preset)
+                                                                presets = listPresets(context)
+                                                            }
+                                                            .padding(horizontal = 4.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         EditorTab.AI -> {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 AiTool.values().forEach { tool ->
@@ -2998,25 +3377,30 @@ fun ZxGradeApp() {
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Text("Kualitas kompresi", fontSize = 12.sp, color = TextMuted)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(80, 90, 100).forEach { q ->
-                            val active = q == selectedQuality
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (active) Color(0xFF2D2D36) else BgChip)
-                                    .border(1.dp, if (active) BorderActive else BorderLine, RoundedCornerShape(10.dp))
-                                    .clickable { selectedQuality = q }
-                                    .padding(vertical = 10.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text("$q%", fontSize = 13.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = if (active) TextInk else TextMuted)
+                    if (selectedFormat != ExportFormat.PNG) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        Text("Kualitas kompresi", fontSize = 12.sp, color = TextMuted)
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(80, 90, 100).forEach { q ->
+                                val active = q == selectedQuality
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (active) Color(0xFF2D2D36) else BgChip)
+                                        .border(1.dp, if (active) BorderActive else BorderLine, RoundedCornerShape(10.dp))
+                                        .clickable { selectedQuality = q }
+                                        .padding(vertical = 10.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text("$q%", fontSize = 13.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = if (active) TextInk else TextMuted)
+                                }
                             }
                         }
+                    } else {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Text("PNG disimpan tanpa kompresi (lossless).", fontSize = 11.sp, color = TextMuted)
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
@@ -3051,6 +3435,124 @@ fun ZxGradeApp() {
                             colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
                             modifier = Modifier.weight(1f)
                         ) { Text("Ekspor", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A0A0C)) }
+                    }
+                }
+            }
+        }
+
+        // Save Preset Dialog
+        if (showSavePresetDialog) {
+            Dialog(onDismissRequest = { showSavePresetDialog = false }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(BgSurface)
+                        .border(1.dp, BorderLine, RoundedCornerShape(16.dp))
+                        .padding(18.dp)
+                ) {
+                    Text("Simpan Preset", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextInk)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text("Simpan seluruh setelan warna, HSL, wheel, dan detail saat ini.", fontSize = 11.sp, color = TextMuted)
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = presetNameInput,
+                        onValueChange = { presetNameInput = it },
+                        label = { Text("Nama preset", fontSize = 11.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(onClick = { showSavePresetDialog = false }, shape = RoundedCornerShape(10.dp), modifier = Modifier.weight(1f)) {
+                            Text("Batal", fontSize = 13.sp, color = TextInk)
+                        }
+                        Button(
+                            onClick = {
+                                val saved = savePreset(context, presetNameInput, editState)
+                                presets = listPresets(context)
+                                showSavePresetDialog = false
+                                bannerState = ExportBannerState("Preset disimpan", saved.name)
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Simpan", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A0A0C))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Share Preset QR Dialog
+        if (qrPresetToShare != null) {
+            val targetPreset = qrPresetToShare!!
+            val payload = remember(targetPreset.id) { encodePresetPayload(targetPreset) }
+            val qrBmp = remember(payload) { generateQrBitmap(payload, 560) }
+            Dialog(onDismissRequest = { qrPresetToShare = null }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(BgSurface)
+                        .border(1.dp, BorderLine, RoundedCornerShape(16.dp))
+                        .padding(18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(targetPreset.name, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = TextInk)
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text("Scan pakai fitur 'Scan QR' di ZX Grade", fontSize = 11.sp, color = TextMuted)
+                    Spacer(modifier = Modifier.height(14.dp))
+                    if (qrBmp != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(210.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.White)
+                                .padding(10.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Image(
+                                bitmap = qrBmp.asImageBitmap(),
+                                contentDescription = "QR Preset",
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    } else {
+                        Text("Preset terlalu panjang untuk QR code. Gunakan tombol File (.zxg.json).", fontSize = 11.sp, color = TextMuted)
+                    }
+                    Spacer(modifier = Modifier.height(16.dp))
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("ZXGrade Preset", payload))
+                                bannerState = ExportBannerState("Kode preset disalin", targetPreset.name)
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Salin Kode", fontSize = 11.sp, color = TextInk)
+                        }
+                        if (qrBmp != null) {
+                            Button(
+                                onClick = {
+                                    val ok = saveQrToGallery(context, qrBmp, targetPreset.name)
+                                    qrPresetToShare = null
+                                    bannerState = if (ok) {
+                                        ExportBannerState("QR disimpan", "Pictures/ZXGrade/QR")
+                                    } else {
+                                        ExportBannerState("Gagal simpan QR", "Coba lagi", isError = true)
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Simpan QR", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF0A0A0C))
+                            }
+                        }
                     }
                 }
             }
