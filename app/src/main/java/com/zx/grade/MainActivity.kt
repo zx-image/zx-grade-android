@@ -189,6 +189,19 @@ private enum class MaskTarget(val label: String) {
     BACKGROUND("Latar")
 }
 
+private data class MaskLayerEdit(
+    val exposure: Float = 0f,
+    val contrast: Float = 0f,
+    val saturation: Float = 0f,
+    val warmth: Float = 0f
+) {
+    fun isModified(): Boolean =
+        kotlin.math.abs(exposure) > 0.01f ||
+            kotlin.math.abs(contrast) > 0.01f ||
+            kotlin.math.abs(saturation) > 0.01f ||
+            kotlin.math.abs(warmth) > 0.01f
+}
+
 private enum class GradeParam(val label: String) {
     EXPOSURE("Exposure"),
     CONTRAST("Contrast"),
@@ -304,11 +317,19 @@ private data class EditState(
     val bokehY: Float = 0.45f,      // 0..1
     val bokehMode: BokehMode = BokehMode.SUBJECT,
     val maskTarget: MaskTarget = MaskTarget.SUBJECT,
-    val maskExposure: Float = 0f,
-    val maskContrast: Float = 0f,
-    val maskSaturation: Float = 0f,
-    val maskWarmth: Float = 0f
+    val subjectMaskEdit: MaskLayerEdit = MaskLayerEdit(),
+    val backgroundMaskEdit: MaskLayerEdit = MaskLayerEdit()
 ) {
+    fun activeMaskEdit(): MaskLayerEdit =
+        if (maskTarget == MaskTarget.SUBJECT) subjectMaskEdit else backgroundMaskEdit
+
+    fun updateActiveMaskEdit(block: (MaskLayerEdit) -> MaskLayerEdit): EditState =
+        if (maskTarget == MaskTarget.SUBJECT) {
+            copy(subjectMaskEdit = block(subjectMaskEdit))
+        } else {
+            copy(backgroundMaskEdit = block(backgroundMaskEdit))
+        }
+
     fun geometryKey(): GeometryKey = GeometryKey(aspectPreset, customW, customH, baseRotationDeg, fineRotationDeg)
 
     fun getBasic(param: GradeParam): Float = when (param) {
@@ -397,10 +418,14 @@ private data class EditState(
         o.put("bokehY", bokehY.toDouble())
         o.put("bokehMode", bokehMode.name)
         o.put("maskTarget", maskTarget.name)
-        o.put("maskExposure", maskExposure.toDouble())
-        o.put("maskContrast", maskContrast.toDouble())
-        o.put("maskSaturation", maskSaturation.toDouble())
-        o.put("maskWarmth", maskWarmth.toDouble())
+        o.put("subjExp", subjectMaskEdit.exposure.toDouble())
+        o.put("subjCon", subjectMaskEdit.contrast.toDouble())
+        o.put("subjSat", subjectMaskEdit.saturation.toDouble())
+        o.put("subjWarm", subjectMaskEdit.warmth.toDouble())
+        o.put("bgExp", backgroundMaskEdit.exposure.toDouble())
+        o.put("bgCon", backgroundMaskEdit.contrast.toDouble())
+        o.put("bgSat", backgroundMaskEdit.saturation.toDouble())
+        o.put("bgWarm", backgroundMaskEdit.warmth.toDouble())
 
         val hslObj = JSONObject()
         HslColor.values().forEach { c ->
@@ -481,10 +506,18 @@ private data class EditState(
                     bokehY = o.optDouble("bokehY", 0.45).toFloat(),
                     bokehMode = BokehMode.values().firstOrNull { it.name == o.optString("bokehMode", BokehMode.SUBJECT.name) } ?: BokehMode.SUBJECT,
                     maskTarget = MaskTarget.values().firstOrNull { it.name == o.optString("maskTarget", MaskTarget.SUBJECT.name) } ?: MaskTarget.SUBJECT,
-                    maskExposure = o.optDouble("maskExposure", 0.0).toFloat(),
-                    maskContrast = o.optDouble("maskContrast", 0.0).toFloat(),
-                    maskSaturation = o.optDouble("maskSaturation", 0.0).toFloat(),
-                    maskWarmth = o.optDouble("maskWarmth", 0.0).toFloat()
+                    subjectMaskEdit = MaskLayerEdit(
+                        exposure = o.optDouble("subjExp", 0.0).toFloat(),
+                        contrast = o.optDouble("subjCon", 0.0).toFloat(),
+                        saturation = o.optDouble("subjSat", 0.0).toFloat(),
+                        warmth = o.optDouble("subjWarm", 0.0).toFloat()
+                    ),
+                    backgroundMaskEdit = MaskLayerEdit(
+                        exposure = o.optDouble("bgExp", 0.0).toFloat(),
+                        contrast = o.optDouble("bgCon", 0.0).toFloat(),
+                        saturation = o.optDouble("bgSat", 0.0).toFloat(),
+                        warmth = o.optDouble("bgWarm", 0.0).toFloat()
+                    )
                 )
             } catch (_: Exception) {
                 EditState()
@@ -1040,11 +1073,8 @@ uniform float uBokehStrength;
 uniform float uBokehRadius;
 uniform float uBokehFeather;
 uniform vec2 uBokehCenter;
-uniform float uMaskInvert;
-uniform float uMaskExposure;
-uniform float uMaskContrast;
-uniform float uMaskSaturation;
-uniform float uMaskWarmth;
+uniform vec4 uSubjMask; // exp, con, sat, warm
+uniform vec4 uBgMask;   // exp, con, sat, warm
 
 vec3 rgb2hsv(vec3 c) {
     vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
@@ -1101,17 +1131,27 @@ void main() {
     vec3 col = baseSample.rgb;
 
     if (uBypass > 0.5) {
-        if (uHasSubjectMask > 0.5 && (abs(uMaskExposure) > 0.001 || abs(uMaskContrast) > 0.001 || abs(uMaskSaturation) > 0.001 || abs(uMaskWarmth) > 0.001)) {
-            float mVal = texture2D(uMaskTexture, vTexCoord).r;
-            float mWeight = (uMaskInvert > 0.5) ? (1.0 - mVal) : mVal;
-            vec3 mCol = col * pow(2.0, uMaskExposure * 1.6);
-            mCol = (mCol - 0.5) * (1.0 + uMaskContrast * 0.75) + 0.5;
-            float mLum = dot(mCol, vec3(0.299, 0.587, 0.114));
-            mCol = mix(vec3(mLum), mCol, 1.0 + uMaskSaturation);
-            mCol.r += uMaskWarmth * 0.12;
-            mCol.b -= uMaskWarmth * 0.12;
-            mCol = clamp(mCol, 0.0, 1.0);
-            col = mix(col, mCol, clamp(mWeight, 0.0, 1.0));
+        if (uHasSubjectMask > 0.5) {
+            float mSubj = clamp(texture2D(uMaskTexture, vTexCoord).r, 0.0, 1.0);
+            float mBg = 1.0 - mSubj;
+            if (dot(abs(uSubjMask), vec4(1.0)) > 0.001) {
+                vec3 sCol = col * pow(2.0, uSubjMask.x * 1.6);
+                sCol = (sCol - 0.5) * (1.0 + uSubjMask.y * 0.75) + 0.5;
+                float sLum = dot(sCol, vec3(0.299, 0.587, 0.114));
+                sCol = mix(vec3(sLum), sCol, 1.0 + uSubjMask.z);
+                sCol.r += uSubjMask.w * 0.12;
+                sCol.b -= uSubjMask.w * 0.12;
+                col = mix(col, clamp(sCol, 0.0, 1.0), mSubj);
+            }
+            if (dot(abs(uBgMask), vec4(1.0)) > 0.001) {
+                vec3 bCol = col * pow(2.0, uBgMask.x * 1.6);
+                bCol = (bCol - 0.5) * (1.0 + uBgMask.y * 0.75) + 0.5;
+                float bLum = dot(bCol, vec3(0.299, 0.587, 0.114));
+                bCol = mix(vec3(bLum), bCol, 1.0 + uBgMask.z);
+                bCol.r += uBgMask.w * 0.12;
+                bCol.b -= uBgMask.w * 0.12;
+                col = mix(col, clamp(bCol, 0.0, 1.0), mBg);
+            }
         }
         gl_FragColor = vec4(col, 1.0);
         return;
@@ -1413,11 +1453,20 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
         GLES20.glUniform1f(uBokehRadiusLoc, s.bokehRadius / 100f)
         GLES20.glUniform1f(uBokehFeatherLoc, s.bokehFeather / 100f)
         GLES20.glUniform2f(uBokehCenterLoc, s.bokehX, s.bokehY)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uMaskInvert"), if (s.maskTarget == MaskTarget.BACKGROUND) 1f else 0f)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uMaskExposure"), s.maskExposure / 100f)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uMaskContrast"), s.maskContrast / 100f)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uMaskSaturation"), s.maskSaturation / 100f)
-        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uMaskWarmth"), s.maskWarmth / 100f)
+        GLES20.glUniform4f(
+            GLES20.glGetUniformLocation(program, "uSubjMask"),
+            s.subjectMaskEdit.exposure / 100f,
+            s.subjectMaskEdit.contrast / 100f,
+            s.subjectMaskEdit.saturation / 100f,
+            s.subjectMaskEdit.warmth / 100f
+        )
+        GLES20.glUniform4f(
+            GLES20.glGetUniformLocation(program, "uBgMask"),
+            s.backgroundMaskEdit.exposure / 100f,
+            s.backgroundMaskEdit.contrast / 100f,
+            s.backgroundMaskEdit.saturation / 100f,
+            s.backgroundMaskEdit.warmth / 100f
+        )
 
         vertexBuffer.position(0)
         GLES20.glEnableVertexAttribArray(aPositionLoc)
@@ -3173,10 +3222,12 @@ fun ZxGradeApp() {
                         }
 
                         EditorTab.MASK -> {
+                            val activeLayer = editState.activeMaskEdit()
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                     MaskTarget.values().forEach { t ->
                                         val active = editState.maskTarget == t
+                                        val modified = if (t == MaskTarget.SUBJECT) editState.subjectMaskEdit.isModified() else editState.backgroundMaskEdit.isModified()
                                         Box(
                                             modifier = Modifier
                                                 .weight(1f)
@@ -3187,7 +3238,12 @@ fun ZxGradeApp() {
                                                 .padding(vertical = 7.dp),
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            Text(t.label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (active) Color(0xFF0A0A0C) else TextInk)
+                                            Text(
+                                                if (modified) "${t.label} •" else t.label,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (active) Color(0xFF0A0A0C) else TextInk
+                                            )
                                         }
                                     }
                                     OutlinedButton(
@@ -3200,7 +3256,7 @@ fun ZxGradeApp() {
                                                     subjectMaskBitmap = mask
                                                     glRenderer.setSubjectMaskBitmap(mask)
                                                     isSegmenting = false
-                                                    bannerState = ExportBannerState("Mask AI siap", "Atur ${editState.maskTarget.label}")
+                                                    bannerState = ExportBannerState("Mask AI siap", "Layer Subjek & Latar tersimpan terpisah")
                                                 },
                                                 onError = { msg ->
                                                     isSegmenting = false
@@ -3217,10 +3273,10 @@ fun ZxGradeApp() {
                                 }
                                 if (subjectMaskBitmap != null) {
                                     listOf(
-                                        Triple("Cahaya", editState.maskExposure) { v: Float -> editState = editState.copy(maskExposure = v) },
-                                        Triple("Kontras", editState.maskContrast) { v: Float -> editState = editState.copy(maskContrast = v) },
-                                        Triple("Saturasi", editState.maskSaturation) { v: Float -> editState = editState.copy(maskSaturation = v) },
-                                        Triple("Warmth", editState.maskWarmth) { v: Float -> editState = editState.copy(maskWarmth = v) }
+                                        Triple("Cahaya", activeLayer.exposure) { v: Float -> editState = editState.updateActiveMaskEdit { it.copy(exposure = v) } },
+                                        Triple("Kontras", activeLayer.contrast) { v: Float -> editState = editState.updateActiveMaskEdit { it.copy(contrast = v) } },
+                                        Triple("Saturasi", activeLayer.saturation) { v: Float -> editState = editState.updateActiveMaskEdit { it.copy(saturation = v) } },
+                                        Triple("Warmth", activeLayer.warmth) { v: Float -> editState = editState.updateActiveMaskEdit { it.copy(warmth = v) } }
                                     ).forEach { (lbl, valF, onChg) ->
                                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                             Text("$lbl (${editState.maskTarget.label})", fontSize = 10.sp, color = TextMuted)
@@ -3232,6 +3288,16 @@ fun ZxGradeApp() {
                                             valueRange = -100f..100f,
                                             colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine),
                                             modifier = Modifier.height(24.dp)
+                                        )
+                                    }
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                        Text(
+                                            "Reset ${editState.maskTarget.label}",
+                                            fontSize = 10.sp,
+                                            color = TextMuted,
+                                            modifier = Modifier.clickable {
+                                                editState = editState.updateActiveMaskEdit { MaskLayerEdit() }
+                                            }
                                         )
                                     }
                                 }
