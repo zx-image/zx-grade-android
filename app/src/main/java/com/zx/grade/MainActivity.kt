@@ -3951,99 +3951,8 @@ fun ZxGradeApp() {
             }
         }
 
-        // Studio opening splash animation (single-stage seamless with Theme.ZXGrade)
         if (showSplash) {
-            val reticleAlpha = remember { Animatable(0f) }
-            val logoAlpha = remember { Animatable(0f) }
-            val logoScale = remember { Animatable(0.90f) }
-            val logoOffsetY = remember { Animatable(18f) }
-            val barFraction = remember { Animatable(0f) }
-            val subAlpha = remember { Animatable(0f) }
-            val screenAlpha = remember { Animatable(1f) }
-
-            LaunchedEffect(Unit) {
-                reticleAlpha.animateTo(1f, animationSpec = tween(280, easing = FastOutSlowInEasing))
-                logoAlpha.animateTo(1f, animationSpec = tween(360, easing = FastOutSlowInEasing))
-                logoScale.animateTo(1f, animationSpec = tween(380, easing = FastOutSlowInEasing))
-                logoOffsetY.animateTo(0f, animationSpec = tween(380, easing = FastOutSlowInEasing))
-                barFraction.animateTo(1f, animationSpec = tween(320, easing = FastOutSlowInEasing))
-                subAlpha.animateTo(1f, animationSpec = tween(260, easing = FastOutSlowInEasing))
-                kotlinx.coroutines.delay(340)
-                screenAlpha.animateTo(0f, animationSpec = tween(280, easing = FastOutSlowInEasing))
-                showSplash = false
-            }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { alpha = screenAlpha.value }
-                    .background(Color(0xFF121214)),
-                contentAlignment = Alignment.Center
-            ) {
-                // Subtle viewfinder focus reticle corners
-                Canvas(
-                    modifier = Modifier
-                        .size(220.dp)
-                        .graphicsLayer { alpha = reticleAlpha.value * 0.42f }
-                ) {
-                    val arm = 22.dp.toPx()
-                    val strokeW = 1.2.dp.toPx()
-                    val c = Color(0xFF8E8E9B)
-                    // Top-left
-                    drawLine(c, Offset(0f, 0f), Offset(arm, 0f), strokeW)
-                    drawLine(c, Offset(0f, 0f), Offset(0f, arm), strokeW)
-                    // Top-right
-                    drawLine(c, Offset(size.width, 0f), Offset(size.width - arm, 0f), strokeW)
-                    drawLine(c, Offset(size.width, 0f), Offset(size.width, arm), strokeW)
-                    // Bottom-left
-                    drawLine(c, Offset(0f, size.height), Offset(arm, size.height), strokeW)
-                    drawLine(c, Offset(0f, size.height), Offset(0f, size.height - arm), strokeW)
-                    // Bottom-right
-                    drawLine(c, Offset(size.width, size.height), Offset(size.width - arm, size.height), strokeW)
-                    drawLine(c, Offset(size.width, size.height), Offset(size.width, size.height - arm), strokeW)
-                    // Subtle center crosshair dot
-                    drawCircle(Color(0xFFB31E2D).copy(alpha = 0.65f), radius = 1.8.dp.toPx(), center = Offset(size.width / 2f, size.height / 2f + 56.dp.toPx()))
-                }
-
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.graphicsLayer {
-                        alpha = logoAlpha.value
-                        scaleX = logoScale.value
-                        scaleY = logoScale.value
-                        translationY = logoOffsetY.value
-                    }
-                ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.zx_logo),
-                        contentDescription = "ZX Grade",
-                        modifier = Modifier.width(82.dp),
-                        contentScale = ContentScale.Fit
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Box(
-                        modifier = Modifier
-                            .width((58 * barFraction.value).dp)
-                            .height(2.dp)
-                            .background(Color(0xFFB31E2D))
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = "GRADE",
-                        fontSize = 11.sp,
-                        letterSpacing = 5.sp,
-                        color = TextInk.copy(alpha = 0.9f * subAlpha.value),
-                        fontWeight = FontWeight.Medium
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "STUDIO COLOR ENGINE",
-                        fontSize = 8.sp,
-                        letterSpacing = 2.5.sp,
-                        color = TextMuted.copy(alpha = 0.72f * subAlpha.value)
-                    )
-                }
-            }
+            ZxSplashOverlay(onFinish = { showSplash = false })
         }
 
         // Manual Camera2 overlay (JPG & DNG directly into internal Vault!)
@@ -4737,6 +4646,99 @@ private fun ZxManualCameraScreen(
                     modifier = Modifier.align(Alignment.CenterEnd)
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun ZxSplashOverlay(onFinish: () -> Unit) {
+    val reticleAlpha = remember { Animatable(0f) }
+    val logoAlpha = remember { Animatable(0f) }
+    val logoScale = remember { Animatable(0.90f) }
+    val logoOffsetY = remember { Animatable(18f) }
+    val barFraction = remember { Animatable(0f) }
+    val subAlpha = remember { Animatable(0f) }
+    val screenAlpha = remember { Animatable(1f) }
+
+    LaunchedEffect(Unit) {
+        reticleAlpha.animateTo(1f, animationSpec = tween(280, easing = FastOutSlowInEasing))
+        logoAlpha.animateTo(1f, animationSpec = tween(360, easing = FastOutSlowInEasing))
+        logoScale.animateTo(1f, animationSpec = tween(380, easing = FastOutSlowInEasing))
+        logoOffsetY.animateTo(0f, animationSpec = tween(380, easing = FastOutSlowInEasing))
+        barFraction.animateTo(1f, animationSpec = tween(320, easing = FastOutSlowInEasing))
+        subAlpha.animateTo(1f, animationSpec = tween(260, easing = FastOutSlowInEasing))
+        kotlinx.coroutines.delay(340)
+        screenAlpha.animateTo(0f, animationSpec = tween(280, easing = FastOutSlowInEasing))
+        onFinish()
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer { alpha = screenAlpha.value }
+            .background(Color(0xFF121214)),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(
+            modifier = Modifier
+                .size(220.dp)
+                .graphicsLayer { alpha = reticleAlpha.value * 0.42f }
+        ) {
+            val arm = 22.dp.toPx()
+            val strokeW = 1.2.dp.toPx()
+            val c = Color(0xFF8E8E9B)
+            drawLine(c, Offset(0f, 0f), Offset(arm, 0f), strokeW)
+            drawLine(c, Offset(0f, 0f), Offset(0f, arm), strokeW)
+            drawLine(c, Offset(size.width, 0f), Offset(size.width - arm, 0f), strokeW)
+            drawLine(c, Offset(size.width, 0f), Offset(size.width, arm), strokeW)
+            drawLine(c, Offset(0f, size.height), Offset(arm, size.height), strokeW)
+            drawLine(c, Offset(0f, size.height), Offset(0f, size.height - arm), strokeW)
+            drawLine(c, Offset(size.width, size.height), Offset(size.width - arm, size.height), strokeW)
+            drawLine(c, Offset(size.width, size.height), Offset(size.width, size.height - arm), strokeW)
+            drawCircle(
+                Color(0xFFB31E2D).copy(alpha = 0.65f),
+                radius = 1.8.dp.toPx(),
+                center = Offset(size.width / 2f, size.height / 2f + 56.dp.toPx())
+            )
+        }
+
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.graphicsLayer {
+                alpha = logoAlpha.value
+                scaleX = logoScale.value
+                scaleY = logoScale.value
+                translationY = logoOffsetY.value
+            }
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.zx_logo),
+                contentDescription = "ZX Grade",
+                modifier = Modifier.width(82.dp),
+                contentScale = ContentScale.Fit
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Box(
+                modifier = Modifier
+                    .width((58 * barFraction.value).dp)
+                    .height(2.dp)
+                    .background(Color(0xFFB31E2D))
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = "GRADE",
+                fontSize = 11.sp,
+                letterSpacing = 5.sp,
+                color = TextInk.copy(alpha = 0.9f * subAlpha.value),
+                fontWeight = FontWeight.Medium
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "STUDIO COLOR ENGINE",
+                fontSize = 8.sp,
+                letterSpacing = 2.5.sp,
+                color = TextMuted.copy(alpha = 0.72f * subAlpha.value)
+            )
         }
     }
 }
