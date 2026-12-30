@@ -11,8 +11,8 @@ android {
         applicationId = "com.zx.grade"
         minSdk = 24
         targetSdk = 34
-        versionCode = 25
-        versionName = "1.5.1"
+        versionCode = 26
+        versionName = "1.5.2"
     }
 
     buildTypes {

@@ -2186,35 +2186,24 @@ fun ZxGradeApp() {
     var activeVaultPhoto by remember { mutableStateOf<VaultPhoto?>(null) }
     var photoToDelete by remember { mutableStateOf<VaultPhoto?>(null) }
     var activeVaultFilter by remember { mutableStateOf(VaultFilter.ALL) }
-    val presetsState: MutableState<List<ZxPreset>> = remember { mutableStateOf(listPresets(context)) }
-    var presets by presetsState
-    val showSavePresetDialogState: MutableState<Boolean> = remember { mutableStateOf(false) }
-    var showSavePresetDialog by showSavePresetDialogState
-    val presetNameInputState: MutableState<String> = remember { mutableStateOf("") }
-    var presetNameInput by presetNameInputState
+    var presets by remember { mutableStateOf(listPresets(context)) }
+    var showSavePresetDialog by remember { mutableStateOf(false) }
+    var presetNameInput by remember { mutableStateOf("") }
     var qrPresetToShare by remember { mutableStateOf<ZxPreset?>(null) }
 
     var fullBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var undoBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var previewSource by remember { mutableStateOf<Bitmap?>(null) }
     var geomPreview by remember { mutableStateOf<Bitmap?>(null) }
-    val detectedExifRotState: MutableState<Int> = remember { mutableStateOf(0) }
-    var detectedExifRot by detectedExifRotState
+    var detectedExifRot by remember { mutableStateOf(0) }
 
-    val editStateState: MutableState<EditState> = remember { mutableStateOf(EditState()) }
-    var editState by editStateState
-    val activeTabState: MutableState<EditorTab> = remember { mutableStateOf(EditorTab.BASIC) }
-    var activeTab by activeTabState
-    val activeAiToolState: MutableState<AiTool> = remember { mutableStateOf(AiTool.BOKEH) }
-    var activeAiTool by activeAiToolState
-    val activeBasicState: MutableState<GradeParam> = remember { mutableStateOf(GradeParam.EXPOSURE) }
-    var activeBasic by activeBasicState
-    val activeHslColorState: MutableState<HslColor> = remember { mutableStateOf(HslColor.RED) }
-    var activeHslColor by activeHslColorState
-    val activeHslChannelState: MutableState<HslChannel> = remember { mutableStateOf(HslChannel.HUE) }
-    var activeHslChannel by activeHslChannelState
-    val activeWheelState: MutableState<WheelTarget> = remember { mutableStateOf(WheelTarget.MIDTONES) }
-    var activeWheel by activeWheelState
+    var editState by remember { mutableStateOf(EditState()) }
+    var activeTab by remember { mutableStateOf(EditorTab.BASIC) }
+    var activeAiTool by remember { mutableStateOf(AiTool.BOKEH) }
+    var activeBasic by remember { mutableStateOf(GradeParam.EXPOSURE) }
+    var activeHslColor by remember { mutableStateOf(HslColor.RED) }
+    var activeHslChannel by remember { mutableStateOf(HslChannel.HUE) }
+    var activeWheel by remember { mutableStateOf(WheelTarget.MIDTONES) }
     var showOriginal by remember { mutableStateOf(false) }
 
     // Zoom & pan state
@@ -2223,17 +2212,13 @@ fun ZxGradeApp() {
 
     // Erase brush state
     var eraseMaskPoints by remember { mutableStateOf<List<Pair<Offset, Float>>>(emptyList()) }
-    val brushSizeNormState: MutableState<Float> = remember { mutableStateOf(0.055f) }
-    var brushSizeNorm by brushSizeNormState
+    var brushSizeNorm by remember { mutableStateOf(0.055f) }
     var activeBrushCursor by remember { mutableStateOf<Offset?>(null) }
     var canvasBoxSize by remember { mutableStateOf(IntSize(1, 1)) }
-    val isProcessingAiState: MutableState<Boolean> = remember { mutableStateOf(false) }
-    var isProcessingAi by isProcessingAiState
-    val aiProgressTextState: MutableState<String> = remember { mutableStateOf("Memproses...") }
-    var aiProgressText by aiProgressTextState
+    var isProcessingAi by remember { mutableStateOf(false) }
+    var aiProgressText by remember { mutableStateOf("Memproses...") }
     var subjectMaskBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    val isSegmentingState: MutableState<Boolean> = remember { mutableStateOf(false) }
-    var isSegmenting by isSegmentingState
+    var isSegmenting by remember { mutableStateOf(false) }
 
     var showExportDialog by remember { mutableStateOf(false) }
     var selectedFormat by remember { mutableStateOf(ExportFormat.JPG) }
@@ -3026,27 +3011,25 @@ fun ZxGradeApp() {
 
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    ZxEditorTabBody(
-                        presetsState = presetsState,
-                        showSavePresetDialogState = showSavePresetDialogState,
-                        presetNameInputState = presetNameInputState,
-                        detectedExifRotState = detectedExifRotState,
-                        editStateState = editStateState,
-                        activeTabState = activeTabState,
-                        activeAiToolState = activeAiToolState,
-                        activeBasicState = activeBasicState,
-                        activeHslColorState = activeHslColorState,
-                        activeHslChannelState = activeHslChannelState,
-                        activeWheelState = activeWheelState,
-                        brushSizeNormState = brushSizeNormState,
-                        isProcessingAiState = isProcessingAiState,
-                        aiProgressTextState = aiProgressTextState,
-                        isSegmentingState = isSegmentingState,
-                        context = context,
-                        scope = scope,
-                        activeVaultPhoto = activeVaultPhoto,
-                        glRenderer = glRenderer
-                    )
+                    when (activeTab) {
+                        EditorTab.BASIC -> {
+                            val currentVal = editState.getBasic(activeBasic).roundToInt()
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(activeBasic.label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextInk)
+                                Text(if (currentVal > 0) "+$currentVal" else "$currentVal", fontSize = 12.sp, color = TextMuted)
+                            }
+                            Slider(
+                                value = editState.getBasic(activeBasic),
+                                onValueChange = { editState = editState.updateBasic(activeBasic, it) },
+                                valueRange = -100f..100f,
+                                colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine)
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                GradeParam.values().forEach { param ->
+                                    val selected = param == activeBasic
                                     val modified = editState.getBasic(param).roundToInt() != 0
                                     FilterChip(
                                         selected = selected,
@@ -4060,97 +4043,7 @@ fun ZxGradeApp() {
 
         // Studio opening splash animation (single-stage seamless with Theme.ZXGrade)
         if (showSplash) {
-            val reticleAlpha = remember { Animatable(0f) }
-            val logoAlpha = remember { Animatable(0f) }
-            val logoScale = remember { Animatable(0.90f) }
-            val logoOffsetY = remember { Animatable(18f) }
-            val barFraction = remember { Animatable(0f) }
-            val subAlpha = remember { Animatable(0f) }
-            val screenAlpha = remember { Animatable(1f) }
-
-            LaunchedEffect(Unit) {
-                reticleAlpha.animateTo(1f, animationSpec = tween(280, easing = FastOutSlowInEasing))
-                logoAlpha.animateTo(1f, animationSpec = tween(360, easing = FastOutSlowInEasing))
-                logoScale.animateTo(1f, animationSpec = tween(380, easing = FastOutSlowInEasing))
-                logoOffsetY.animateTo(0f, animationSpec = tween(380, easing = FastOutSlowInEasing))
-                barFraction.animateTo(1f, animationSpec = tween(320, easing = FastOutSlowInEasing))
-                subAlpha.animateTo(1f, animationSpec = tween(260, easing = FastOutSlowInEasing))
-                kotlinx.coroutines.delay(340)
-                screenAlpha.animateTo(0f, animationSpec = tween(280, easing = FastOutSlowInEasing))
-                showSplash = false
-            }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer { alpha = screenAlpha.value }
-                    .background(Color(0xFF121214)),
-                contentAlignment = Alignment.Center
-            ) {
-                // Subtle viewfinder focus reticle corners
-                Canvas(
-                    modifier = Modifier
-                        .size(220.dp)
-                        .graphicsLayer { alpha = reticleAlpha.value * 0.42f }
-                ) {
-                    val arm = 22.dp.toPx()
-                    val strokeW = 1.2.dp.toPx()
-                    val c = Color(0xFF8E8E9B)
-                    // Top-left
-                    drawLine(c, Offset(0f, 0f), Offset(arm, 0f), strokeW)
-                    drawLine(c, Offset(0f, 0f), Offset(0f, arm), strokeW)
-                    // Top-right
-                    drawLine(c, Offset(size.width, 0f), Offset(size.width - arm, 0f), strokeW)
-                    drawLine(c, Offset(size.width, 0f), Offset(size.width, arm), strokeW)
-                    // Bottom-left
-                    drawLine(c, Offset(0f, size.height), Offset(arm, size.height), strokeW)
-                    drawLine(c, Offset(0f, size.height), Offset(0f, size.height - arm), strokeW)
-                    // Bottom-right
-                    drawLine(c, Offset(size.width, size.height), Offset(size.width - arm, size.height), strokeW)
-                    drawLine(c, Offset(size.width, size.height), Offset(size.width, size.height - arm), strokeW)
-                    // Subtle center crosshair dot
-                    drawCircle(Color(0xFFB31E2D).copy(alpha = 0.65f), radius = 1.8.dp.toPx(), center = Offset(size.width / 2f, size.height / 2f + 56.dp.toPx()))
-                }
-
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.graphicsLayer {
-                        alpha = logoAlpha.value
-                        scaleX = logoScale.value
-                        scaleY = logoScale.value
-                        translationY = logoOffsetY.value
-                    }
-                ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.zx_logo),
-                        contentDescription = "ZX Grade",
-                        modifier = Modifier.width(82.dp),
-                        contentScale = ContentScale.Fit
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Box(
-                        modifier = Modifier
-                            .width((58 * barFraction.value).dp)
-                            .height(2.dp)
-                            .background(Color(0xFFB31E2D))
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = "GRADE",
-                        fontSize = 11.sp,
-                        letterSpacing = 5.sp,
-                        color = TextInk.copy(alpha = 0.9f * subAlpha.value),
-                        fontWeight = FontWeight.Medium
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "STUDIO COLOR ENGINE",
-                        fontSize = 8.sp,
-                        letterSpacing = 2.5.sp,
-                        color = TextMuted.copy(alpha = 0.72f * subAlpha.value)
-                    )
-                }
-            }
+            ZxSplashOverlay(onFinished = { showSplash = false })
         }
 
         // Manual Camera2 overlay (JPG & DNG directly into internal Vault!)
@@ -4900,59 +4793,96 @@ private fun ZxManualCameraScreen(
 }
 
 @Composable
-private fun ZxEditorTabBody(
-    presetsState: MutableState<List<ZxPreset>>,
-    showSavePresetDialogState: MutableState<Boolean>,
-    presetNameInputState: MutableState<String>,
-    detectedExifRotState: MutableState<Int>,
-    editStateState: MutableState<EditState>,
-    activeTabState: MutableState<EditorTab>,
-    activeAiToolState: MutableState<AiTool>,
-    activeBasicState: MutableState<GradeParam>,
-    activeHslColorState: MutableState<HslColor>,
-    activeHslChannelState: MutableState<HslChannel>,
-    activeWheelState: MutableState<WheelTarget>,
-    brushSizeNormState: MutableState<Float>,
-    isProcessingAiState: MutableState<Boolean>,
-    aiProgressTextState: MutableState<String>,
-    isSegmentingState: MutableState<Boolean>,
-    context: Context,
-    scope: kotlinx.coroutines.CoroutineScope,
-    activeVaultPhoto: VaultPhoto?,
-    glRenderer: ZxGradeGlRenderer
+private fun ZxSplashOverlay(onFinished: () -> Unit) {
+val reticleAlpha = remember { Animatable(0f) }
+val logoAlpha = remember { Animatable(0f) }
+val logoScale = remember { Animatable(0.90f) }
+val logoOffsetY = remember { Animatable(18f) }
+val barFraction = remember { Animatable(0f) }
+val subAlpha = remember { Animatable(0f) }
+val screenAlpha = remember { Animatable(1f) }
+
+LaunchedEffect(Unit) {
+    reticleAlpha.animateTo(1f, animationSpec = tween(280, easing = FastOutSlowInEasing))
+    logoAlpha.animateTo(1f, animationSpec = tween(360, easing = FastOutSlowInEasing))
+    logoScale.animateTo(1f, animationSpec = tween(380, easing = FastOutSlowInEasing))
+    logoOffsetY.animateTo(0f, animationSpec = tween(380, easing = FastOutSlowInEasing))
+    barFraction.animateTo(1f, animationSpec = tween(320, easing = FastOutSlowInEasing))
+    subAlpha.animateTo(1f, animationSpec = tween(260, easing = FastOutSlowInEasing))
+    kotlinx.coroutines.delay(340)
+    screenAlpha.animateTo(0f, animationSpec = tween(280, easing = FastOutSlowInEasing))
+    onFinished()
+}
+
+Box(
+    modifier = Modifier
+        .fillMaxSize()
+        .graphicsLayer { alpha = screenAlpha.value }
+        .background(Color(0xFF121214)),
+    contentAlignment = Alignment.Center
 ) {
-    var presets by presetsState
-    var showSavePresetDialog by showSavePresetDialogState
-    var presetNameInput by presetNameInputState
-    var detectedExifRot by detectedExifRotState
-    var editState by editStateState
-    var activeTab by activeTabState
-    var activeAiTool by activeAiToolState
-    var activeBasic by activeBasicState
-    var activeHslColor by activeHslColorState
-    var activeHslChannel by activeHslChannelState
-    var activeWheel by activeWheelState
-    var brushSizeNorm by brushSizeNormState
-    var isProcessingAi by isProcessingAiState
-    var aiProgressText by aiProgressTextState
-    var isSegmenting by isSegmentingState
-when (activeTab) {
-    EditorTab.BASIC -> {
-        val currentVal = editState.getBasic(activeBasic).roundToInt()
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(activeBasic.label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextInk)
-            Text(if (currentVal > 0) "+$currentVal" else "$currentVal", fontSize = 12.sp, color = TextMuted)
+    // Subtle viewfinder focus reticle corners
+    Canvas(
+        modifier = Modifier
+            .size(220.dp)
+            .graphicsLayer { alpha = reticleAlpha.value * 0.42f }
+    ) {
+        val arm = 22.dp.toPx()
+        val strokeW = 1.2.dp.toPx()
+        val c = Color(0xFF8E8E9B)
+        // Top-left
+        drawLine(c, Offset(0f, 0f), Offset(arm, 0f), strokeW)
+        drawLine(c, Offset(0f, 0f), Offset(0f, arm), strokeW)
+        // Top-right
+        drawLine(c, Offset(size.width, 0f), Offset(size.width - arm, 0f), strokeW)
+        drawLine(c, Offset(size.width, 0f), Offset(size.width, arm), strokeW)
+        // Bottom-left
+        drawLine(c, Offset(0f, size.height), Offset(arm, size.height), strokeW)
+        drawLine(c, Offset(0f, size.height), Offset(0f, size.height - arm), strokeW)
+        // Bottom-right
+        drawLine(c, Offset(size.width, size.height), Offset(size.width - arm, size.height), strokeW)
+        drawLine(c, Offset(size.width, size.height), Offset(size.width, size.height - arm), strokeW)
+        // Subtle center crosshair dot
+        drawCircle(Color(0xFFB31E2D).copy(alpha = 0.65f), radius = 1.8.dp.toPx(), center = Offset(size.width / 2f, size.height / 2f + 56.dp.toPx()))
+    }
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.graphicsLayer {
+            alpha = logoAlpha.value
+            scaleX = logoScale.value
+            scaleY = logoScale.value
+            translationY = logoOffsetY.value
         }
-        Slider(
-            value = editState.getBasic(activeBasic),
-            onValueChange = { editState = editState.updateBasic(activeBasic, it) },
-            valueRange = -100f..100f,
-            colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine)
+    ) {
+        Image(
+            painter = painterResource(id = R.drawable.zx_logo),
+            contentDescription = "ZX Grade",
+            modifier = Modifier.width(82.dp),
+            contentScale = ContentScale.Fit
         )
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            GradeParam.values().forEach { param ->
-                val selected = param == activeBasic
+        Spacer(modifier = Modifier.height(12.dp))
+        Box(
+            modifier = Modifier
+                .width((58 * barFraction.value).dp)
+                .height(2.dp)
+                .background(Color(0xFFB31E2D))
+        )
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = "GRADE",
+            fontSize = 11.sp,
+            letterSpacing = 5.sp,
+            color = TextInk.copy(alpha = 0.9f * subAlpha.value),
+            fontWeight = FontWeight.Medium
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "STUDIO COLOR ENGINE",
+            fontSize = 8.sp,
+            letterSpacing = 2.5.sp,
+            color = TextMuted.copy(alpha = 0.72f * subAlpha.value)
+        )
+    }
+}
 }
