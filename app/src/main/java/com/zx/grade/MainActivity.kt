@@ -73,7 +73,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.viewinterop.AndroidView
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
 import androidx.compose.ui.window.DialogProperties
 import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
@@ -125,6 +127,11 @@ private enum class EditorTab(val label: String) {
 private enum class AiTool(val label: String) {
     BOKEH("Bokeh"),
     ERASE("Hapus Objek")
+}
+
+private enum class BokehMode(val label: String) {
+    SUBJECT("Detek Subjek"),
+    RADIAL("Fokus Lingkaran")
 }
 
 private enum class GradeParam(val label: String) {
@@ -236,7 +243,8 @@ private data class EditState(
     val bokehRadius: Float = 32f,   // 10..80 (%)
     val bokehFeather: Float = 35f,  // 5..80 (%)
     val bokehX: Float = 0.5f,       // 0..1
-    val bokehY: Float = 0.45f       // 0..1
+    val bokehY: Float = 0.45f,      // 0..1
+    val bokehMode: BokehMode = BokehMode.SUBJECT
 ) {
     fun geometryKey(): GeometryKey = GeometryKey(aspectPreset, customW, customH, baseRotationDeg, fineRotationDeg)
 
@@ -324,6 +332,7 @@ private data class EditState(
         o.put("bokehFeather", bokehFeather.toDouble())
         o.put("bokehX", bokehX.toDouble())
         o.put("bokehY", bokehY.toDouble())
+        o.put("bokehMode", bokehMode.name)
 
         val hslObj = JSONObject()
         HslColor.values().forEach { c ->
@@ -401,7 +410,8 @@ private data class EditState(
                     bokehRadius = o.optDouble("bokehRadius", 32.0).toFloat(),
                     bokehFeather = o.optDouble("bokehFeather", 35.0).toFloat(),
                     bokehX = o.optDouble("bokehX", 0.5).toFloat(),
-                    bokehY = o.optDouble("bokehY", 0.45).toFloat()
+                    bokehY = o.optDouble("bokehY", 0.45).toFloat(),
+                    bokehMode = BokehMode.values().firstOrNull { it.name == o.optString("bokehMode", BokehMode.SUBJECT.name) } ?: BokehMode.SUBJECT
                 )
             } catch (_: Exception) {
                 EditState()
@@ -579,6 +589,9 @@ precision mediump float;
 
 varying vec2 vTexCoord;
 uniform sampler2D uTexture;
+uniform sampler2D uMaskTexture;
+uniform float uHasSubjectMask;
+uniform float uBokehUseSubject;
 uniform vec2 uTexelSize;
 uniform float uBypass;
 
@@ -665,12 +678,20 @@ void main() {
         return;
     }
 
-    // 0. Real-time Bokeh (Focus Mask Blur)
+    // 0. Real-time Bokeh (ML Kit Subject Mask OR Focus Circle)
     if (uBokehStrength > 0.01) {
-        float dist = distance(vTexCoord, uBokehCenter);
-        float mask = smoothstep(uBokehRadius, uBokehRadius + max(0.05, uBokehFeather), dist);
+        float mask = 0.0;
+        if (uBokehUseSubject > 0.5 && uHasSubjectMask > 0.5) {
+            float subjConf = texture2D(uMaskTexture, vTexCoord).r;
+            float lowEdge = clamp(0.32 - uBokehFeather * 0.22, 0.02, 0.45);
+            float highEdge = clamp(0.68 + uBokehFeather * 0.25, 0.55, 0.98);
+            mask = 1.0 - smoothstep(lowEdge, highEdge, subjConf);
+        } else {
+            float dist = distance(vTexCoord, uBokehCenter);
+            mask = smoothstep(uBokehRadius, uBokehRadius + max(0.05, uBokehFeather), dist);
+        }
         if (mask > 0.005) {
-            float blurPx = uBokehStrength * 9.0 * mask;
+            float blurPx = uBokehStrength * 10.5 * mask;
             vec3 blurred = sampleBokeh(vTexCoord, blurPx);
             col = mix(col, blurred, mask);
         }
@@ -759,7 +780,10 @@ private fun wheelToRgbDelta(wheel: WheelAdjustment, strength: Float): FloatArray
 private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
     private var program = 0
     private var textureId = 0
+    private var maskTextureId = 0
     private var pendingBitmap: Bitmap? = null
+    private var pendingMaskBitmap: Bitmap? = null
+    @Volatile var hasSubjectMask: Boolean = false
     private var texW = 1
     private var texH = 1
     private var viewW = 1
@@ -781,7 +805,9 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
         .apply { put(quadVertices); position(0) }
 
     private var aPositionLoc = 0; private var aTexCoordLoc = 0
-    private var uTextureLoc = 0; private var uTexelSizeLoc = 0; private var uBypassLoc = 0
+    private var uTextureLoc = 0; private var uMaskTextureLoc = 0
+    private var uHasSubjectMaskLoc = 0; private var uBokehUseSubjectLoc = 0
+    private var uTexelSizeLoc = 0; private var uBypassLoc = 0
     private var uExposureLoc = 0; private var uContrastLoc = 0
     private var uHighlightsLoc = 0; private var uShadowsLoc = 0
     private var uSaturationLoc = 0; private var uWarmthLoc = 0
@@ -799,6 +825,13 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
         synchronized(this) { pendingBitmap = bmp }
     }
 
+    fun setSubjectMaskBitmap(mask: Bitmap?) {
+        synchronized(this) {
+            pendingMaskBitmap = mask
+            hasSubjectMask = mask != null
+        }
+    }
+
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
         GLES20.glClearColor(0.078f, 0.078f, 0.094f, 1f)
         val vs = compileShader(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER_SRC)
@@ -811,6 +844,9 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
         aPositionLoc = GLES20.glGetAttribLocation(program, "aPosition")
         aTexCoordLoc = GLES20.glGetAttribLocation(program, "aTexCoord")
         uTextureLoc = GLES20.glGetUniformLocation(program, "uTexture")
+        uMaskTextureLoc = GLES20.glGetUniformLocation(program, "uMaskTexture")
+        uHasSubjectMaskLoc = GLES20.glGetUniformLocation(program, "uHasSubjectMask")
+        uBokehUseSubjectLoc = GLES20.glGetUniformLocation(program, "uBokehUseSubject")
         uTexelSizeLoc = GLES20.glGetUniformLocation(program, "uTexelSize")
         uBypassLoc = GLES20.glGetUniformLocation(program, "uBypass")
         uExposureLoc = GLES20.glGetUniformLocation(program, "uExposure")
@@ -835,14 +871,17 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
         uBokehFeatherLoc = GLES20.glGetUniformLocation(program, "uBokehFeather")
         uBokehCenterLoc = GLES20.glGetUniformLocation(program, "uBokehCenter")
 
-        val textures = IntArray(1)
-        GLES20.glGenTextures(1, textures, 0)
+        val textures = IntArray(2)
+        GLES20.glGenTextures(2, textures, 0)
         textureId = textures[0]
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        maskTextureId = textures[1]
+        for (tid in textures) {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tid)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        }
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -869,12 +908,21 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
 
     override fun onDrawFrame(gl: GL10?) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-        val toUpload: Bitmap? = synchronized(this) { val b = pendingBitmap; pendingBitmap = null; b }
-        if (toUpload != null && !toUpload.isRecycled) {
-            texW = max(1, toUpload.width); texH = max(1, toUpload.height)
+        var toUpload: Bitmap? = null
+        var maskToUpload: Bitmap? = null
+        synchronized(this) {
+            toUpload = pendingBitmap; pendingBitmap = null
+            maskToUpload = pendingMaskBitmap; pendingMaskBitmap = null
+        }
+        if (toUpload != null && !toUpload!!.isRecycled) {
+            texW = max(1, toUpload!!.width); texH = max(1, toUpload!!.height)
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
             GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, toUpload, 0)
             updateFitQuad()
+        }
+        if (maskToUpload != null && !maskToUpload!!.isRecycled) {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId)
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, maskToUpload, 0)
         }
         if (program == 0 || textureId == 0) return
 
@@ -883,6 +931,12 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
         GLES20.glUniform1i(uTextureLoc, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId)
+        GLES20.glUniform1i(uMaskTextureLoc, 1)
+        GLES20.glUniform1f(uHasSubjectMaskLoc, if (hasSubjectMask) 1f else 0f)
+        GLES20.glUniform1f(uBokehUseSubjectLoc, if (s.bokehMode == BokehMode.SUBJECT) 1f else 0f)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glUniform2f(uTexelSizeLoc, 1f / texW.toFloat(), 1f / texH.toFloat())
         GLES20.glUniform1f(uBypassLoc, if (bypass) 1f else 0f)
 
@@ -945,6 +999,66 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
 // ON-DEVICE INPAINTING (AI ERASE / SPOT REMOVAL)
 // =========================================================================
 
+private data class FitRect(val left: Float, val top: Float, val width: Float, val height: Float)
+
+private fun computeFitRect(boxW: Float, boxH: Float, imgW: Int, imgH: Int): FitRect {
+    if (boxW <= 1f || boxH <= 1f || imgW <= 0 || imgH <= 0) {
+        return FitRect(0f, 0f, max(1f, boxW), max(1f, boxH))
+    }
+    val imgAspect = imgW.toFloat() / imgH.toFloat()
+    val boxAspect = boxW / boxH
+    return if (imgAspect > boxAspect) {
+        val h = boxW / imgAspect
+        FitRect(0f, (boxH - h) / 2f, boxW, h)
+    } else {
+        val w = boxH * imgAspect
+        FitRect((boxW - w) / 2f, 0f, w, boxH)
+    }
+}
+
+private fun runSubjectSegmentation(
+    bitmap: Bitmap,
+    onSuccess: (Bitmap) -> Unit,
+    onError: (String) -> Unit
+) {
+    try {
+        val options = SubjectSegmenterOptions.Builder()
+            .enableForegroundConfidenceMask()
+            .build()
+        val segmenter = SubjectSegmentation.getClient(options)
+        val inputImage = InputImage.fromBitmap(bitmap, 0)
+        segmenter.process(inputImage)
+            .addOnSuccessListener { result ->
+                val maskBuf = result.foregroundConfidenceMask
+                if (maskBuf == null) {
+                    onError("Mask subjek tidak tersedia")
+                    segmenter.close()
+                    return@addOnSuccessListener
+                }
+                val w = bitmap.width
+                val h = bitmap.height
+                val outPixels = IntArray(w * h)
+                maskBuf.rewind()
+                var i = 0
+                while (i < outPixels.size && maskBuf.hasRemaining()) {
+                    val v = (maskBuf.get().coerceIn(0f, 1f) * 255f).roundToInt()
+                    outPixels[i] = (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+                    i++
+                }
+                val maskBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                maskBmp.setPixels(outPixels, 0, w, 0, 0, w, h)
+                segmenter.close()
+                onSuccess(maskBmp)
+            }
+            .addOnFailureListener { e ->
+                segmenter.close()
+                onError(e.message ?: "Gagal mendeteksi subjek (pastikan Google Play Services aktif)")
+            }
+    } catch (e: Exception) {
+        onError(e.message ?: "ML Kit tidak tersedia di perangkat ini")
+    }
+}
+
 private fun applySpotErase(source: Bitmap, maskPoints: List<Pair<Offset, Float>>): Bitmap {
     val w = source.width
     val h = source.height
@@ -953,7 +1067,7 @@ private fun applySpotErase(source: Bitmap, maskPoints: List<Pair<Offset, Float>>
 
     val pixels = IntArray(w * h)
     out.getPixels(pixels, 0, w, 0, 0, w, h)
-    val mask = BooleanArray(w * h)
+    val baseMask = BooleanArray(w * h)
 
     for ((pt, radiusNorm) in maskPoints) {
         val cx = (pt.x * w).roundToInt()
@@ -970,46 +1084,101 @@ private fun applySpotErase(source: Bitmap, maskPoints: List<Pair<Offset, Float>>
             for (x in minX..maxX) {
                 val dx = x - cx
                 if (dx * dx + dy * dy <= r2) {
-                    mask[row + x] = true
+                    baseMask[row + x] = true
                 }
             }
         }
     }
 
-    // Multi-pass harmonic diffusion from unmasked boundary inward
-    val temp = pixels.clone()
-    val known = mask.map { !it }.toBooleanArray()
-    val passes = 32
-    val dirs = arrayOf(-1, 1, -w, w, -w - 1, -w + 1, w - 1, w + 1)
+    // Dilate mask by 2px to cover dark object edges/halos cleanly
+    val mask = baseMask.clone()
+    for (y in 2 until h - 2) {
+        val row = y * w
+        for (x in 2 until w - 2) {
+            val idx = row + x
+            if (!baseMask[idx]) {
+                if (baseMask[idx - 1] || baseMask[idx + 1] || baseMask[idx - w] || baseMask[idx + w] ||
+                    baseMask[idx - 2] || baseMask[idx + 2] || baseMask[idx - 2 * w] || baseMask[idx + 2 * w]) {
+                    mask[idx] = true
+                }
+            }
+        }
+    }
 
-    for (pass in 0 until passes) {
-        val newlyFilled = ArrayList<Int>()
+    val known = BooleanArray(w * h) { !mask[it] }
+    val dirs = arrayOf(-1, 1, -w, w, -w - 1, -w + 1, w - 1, w + 1)
+    val weights = floatArrayOf(1f, 1f, 1f, 1f, 0.7f, 0.7f, 0.7f, 0.7f)
+
+    // Layer-by-layer inward boundary fill (only samples ALREADY KNOWN pixels — avoids gray fog!)
+    var remaining = true
+    var maxIters = 180
+    while (remaining && maxIters-- > 0) {
+        remaining = false
+        val filledIdx = ArrayList<Int>()
+        val filledCol = ArrayList<Int>()
+
+        for (y in 1 until h - 1) {
+            val row = y * w
+            for (x in 1 until w - 1) {
+                val idx = row + x
+                if (known[idx]) continue
+                remaining = true
+                var sr = 0f; var sg = 0f; var sb = 0f; var sw = 0f
+                for (k in dirs.indices) {
+                    val ni = idx + dirs[k]
+                    if (known[ni]) {
+                        val c = pixels[ni]
+                        val wt = weights[k]
+                        sr += ((c shr 16) and 0xFF) * wt
+                        sg += ((c shr 8) and 0xFF) * wt
+                        sb += (c and 0xFF) * wt
+                        sw += wt
+                    }
+                }
+                if (sw > 0f) {
+                    val nr = (sr / sw).roundToInt().coerceIn(0, 255)
+                    val ng = (sg / sw).roundToInt().coerceIn(0, 255)
+                    val nb = (sb / sw).roundToInt().coerceIn(0, 255)
+                    filledIdx.add(idx)
+                    filledCol.add((0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb)
+                }
+            }
+        }
+        if (filledIdx.isEmpty()) break
+        for (i in filledIdx.indices) {
+            val idx = filledIdx[i]
+            pixels[idx] = filledCol[i]
+            known[idx] = true
+        }
+    }
+
+    // Gentle 4-pass seam smoothing strictly inside the erased mask
+    val smoothTmp = pixels.clone()
+    repeat(4) {
         for (y in 1 until h - 1) {
             val row = y * w
             for (x in 1 until w - 1) {
                 val idx = row + x
                 if (!mask[idx]) continue
                 var sr = 0; var sg = 0; var sb = 0; var cnt = 0
+                val p0 = pixels[idx]
+                sr += ((p0 shr 16) and 0xFF) * 2
+                sg += ((p0 shr 8) and 0xFF) * 2
+                sb += (p0 and 0xFF) * 2
+                cnt += 2
                 for (d in dirs) {
-                    val ni = idx + d
-                    if (known[ni] || pass >= 8) {
-                        val c = pixels[ni]
-                        sr += (c shr 16) and 0xFF
-                        sg += (c shr 8) and 0xFF
-                        sb += c and 0xFF
-                        cnt++
-                    }
+                    val c = pixels[idx + d]
+                    sr += (c shr 16) and 0xFF
+                    sg += (c shr 8) and 0xFF
+                    sb += c and 0xFF
+                    cnt++
                 }
-                if (cnt > 0) {
-                    temp[idx] = (0xFF shl 24) or ((sr / cnt) shl 16) or ((sg / cnt) shl 8) or (sb / cnt)
-                    if (!known[idx]) newlyFilled.add(idx)
-                }
+                smoothTmp[idx] = (0xFF shl 24) or ((sr / cnt) shl 16) or ((sg / cnt) shl 8) or (sb / cnt)
             }
         }
         for (i in mask.indices) {
-            if (mask[i]) pixels[i] = temp[i]
+            if (mask[i]) pixels[i] = smoothTmp[i]
         }
-        for (idx in newlyFilled) known[idx] = true
     }
 
     out.setPixels(pixels, 0, w, 0, 0, w, h)
@@ -1094,7 +1263,7 @@ private fun applyFastBoxBlur(src: Bitmap, radius: Int): Bitmap {
     return up
 }
 
-private fun applyFullPipeline(source: Bitmap, state: EditState): Bitmap {
+private fun applyFullPipeline(source: Bitmap, state: EditState, subjectMask: Bitmap? = null): Bitmap {
     val geomBmp = applyGeometry(source, state)
     val w = geomBmp.width; val h = geomBmp.height
 
@@ -1121,8 +1290,19 @@ private fun applyFullPipeline(source: Bitmap, state: EditState): Bitmap {
         blurBmp.getPixels(blurPixels, 0, w, 0, 0, w, h)
         blurBmp.recycle()
 
+        val useSubjMask = state.bokehMode == BokehMode.SUBJECT && subjectMask != null && !subjectMask.isRecycled
+        val scaledMaskPixels = if (useSubjMask) {
+            val sm = if (subjectMask!!.width == w && subjectMask.height == h) subjectMask
+                     else Bitmap.createScaledBitmap(subjectMask, w, h, true)
+            val arr = IntArray(w * h)
+            sm.getPixels(arr, 0, w, 0, 0, w, h)
+            if (sm !== subjectMask) sm.recycle()
+            arr
+        } else null
         val rad = state.bokehRadius / 100f
         val feather = max(0.05f, state.bokehFeather / 100f)
+        val lowEdge = (0.32f - feather * 0.22f).coerceIn(0.02f, 0.45f)
+        val highEdge = (0.68f + feather * 0.25f).coerceIn(0.55f, 0.98f)
         val cx = state.bokehX
         val cy = state.bokehY
         val strength = state.bokehStrength / 100f
@@ -1130,9 +1310,15 @@ private fun applyFullPipeline(source: Bitmap, state: EditState): Bitmap {
             val vy = y.toFloat() / h.toFloat()
             val row = y * w
             for (x in 0 until w) {
-                val vx = x.toFloat() / w.toFloat()
-                val dist = hypot(vx - cx, vy - cy)
-                val mask = smoothstep(rad, rad + feather, dist) * strength
+                val idxCheck = row + x
+                val mask = if (scaledMaskPixels != null) {
+                    val subjConf = ((scaledMaskPixels[idxCheck] shr 16) and 0xFF) / 255f
+                    (1f - smoothstep(lowEdge, highEdge, subjConf)) * strength
+                } else {
+                    val vx = x.toFloat() / w.toFloat()
+                    val dist = hypot(vx - cx, vy - cy)
+                    smoothstep(rad, rad + feather, dist) * strength
+                }
                 if (mask > 0.01f) {
                     val idx = row + x
                     val o = pixels[idx]
@@ -1283,10 +1469,11 @@ private fun renderAndSaveImage(
     source: Bitmap,
     state: EditState,
     format: ExportFormat,
-    quality: Int
+    quality: Int,
+    subjectMask: Bitmap? = null
 ): SaveResult {
     return try {
-        val output = applyFullPipeline(source, state)
+        val output = applyFullPipeline(source, state, subjectMask)
         val outW = output.width; val outH = output.height
         val buffer = ByteArrayOutputStream()
         output.compress(Bitmap.CompressFormat.JPEG, quality, buffer)
@@ -1422,6 +1609,9 @@ fun ZxGradeApp() {
     var brushSizeNorm by remember { mutableStateOf(0.055f) }
     var canvasBoxSize by remember { mutableStateOf(IntSize(1, 1)) }
     var isProcessingAi by remember { mutableStateOf(false) }
+    var aiProgressText by remember { mutableStateOf("Memproses...") }
+    var subjectMaskBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var isSegmenting by remember { mutableStateOf(false) }
 
     var showExportDialog by remember { mutableStateOf(false) }
     var selectedFormat by remember { mutableStateOf(ExportFormat.JPG) }
@@ -1444,6 +1634,8 @@ fun ZxGradeApp() {
         geomPreview = null
         activeVaultPhoto = null
         eraseMaskPoints = emptyList()
+        subjectMaskBitmap = null
+        glRenderer.setSubjectMaskBitmap(null)
         vaultPhotos = listVaultPhotos(context)
     }
 
@@ -1487,6 +1679,8 @@ fun ZxGradeApp() {
             detectedExifRot = 0
             showOriginal = false
             eraseMaskPoints = emptyList()
+            subjectMaskBitmap = null
+            glRenderer.setSubjectMaskBitmap(null)
             glRenderer.setBitmap(prev)
             glRenderer.editState = savedState
             glRenderer.bypass = false
@@ -1518,6 +1712,8 @@ fun ZxGradeApp() {
                     editState = EditState()
                     showOriginal = false
                     eraseMaskPoints = emptyList()
+                    subjectMaskBitmap = null
+                    glRenderer.setSubjectMaskBitmap(null)
                     glRenderer.setBitmap(prev)
                     glRenderer.editState = EditState()
                     glRenderer.bypass = false
@@ -1768,37 +1964,31 @@ fun ZxGradeApp() {
                         modifier = Modifier.fillMaxSize()
                     )
 
-                    // Interactive touch overlay for AI Bokeh Focus or AI Erase Brush
-                    if (activeTab == EditorTab.AI && activeAiTool == AiTool.BOKEH && editState.bokehStrength > 0f) {
+                    // Interactive touch overlay for AI Bokeh Focus (RADIAL mode only) or AI Erase Brush (letterbox-accurate!)
+                    val refBmpForFit = geomPreview ?: previewSource
+                    val imgWForFit = refBmpForFit?.width ?: 1
+                    val imgHForFit = refBmpForFit?.height ?: 1
+
+                    if (activeTab == EditorTab.AI && activeAiTool == AiTool.BOKEH && editState.bokehMode == BokehMode.RADIAL && editState.bokehStrength > 0f) {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .pointerInput(Unit) {
+                                .pointerInput(imgWForFit, imgHForFit) {
                                     detectTapGestures { offset ->
-                                        val bw = max(1, canvasBoxSize.width).toFloat()
-                                        val bh = max(1, canvasBoxSize.height).toFloat()
-                                        editState = editState.copy(
-                                            bokehX = (offset.x / bw).coerceIn(0.05f, 0.95f),
-                                            bokehY = (offset.y / bh).coerceIn(0.05f, 0.95f)
-                                        )
+                                        val fit = computeFitRect(canvasBoxSize.width.toFloat(), canvasBoxSize.height.toFloat(), imgWForFit, imgHForFit)
+                                        val nx = ((offset.x - fit.left) / max(1f, fit.width)).coerceIn(0.05f, 0.95f)
+                                        val ny = ((offset.y - fit.top) / max(1f, fit.height)).coerceIn(0.05f, 0.95f)
+                                        editState = editState.copy(bokehX = nx, bokehY = ny)
                                     }
                                 }
                         ) {
                             Canvas(modifier = Modifier.fillMaxSize()) {
-                                val cx = editState.bokehX * size.width
-                                val cy = editState.bokehY * size.height
-                                val rPx = (editState.bokehRadius / 100f) * size.minDimension
-                                drawCircle(
-                                    color = Color.White.copy(alpha = 0.45f),
-                                    radius = rPx,
-                                    center = Offset(cx, cy),
-                                    style = Stroke(width = 1.5.dp.toPx())
-                                )
-                                drawCircle(
-                                    color = AccentCrimson,
-                                    radius = 4.dp.toPx(),
-                                    center = Offset(cx, cy)
-                                )
+                                val fit = computeFitRect(size.width, size.height, imgWForFit, imgHForFit)
+                                val cx = fit.left + editState.bokehX * fit.width
+                                val cy = fit.top + editState.bokehY * fit.height
+                                val rPx = (editState.bokehRadius / 100f) * min(fit.width, fit.height)
+                                drawCircle(color = Color.White.copy(alpha = 0.45f), radius = rPx, center = Offset(cx, cy), style = Stroke(width = 1.5.dp.toPx()))
+                                drawCircle(color = AccentCrimson, radius = 4.dp.toPx(), center = Offset(cx, cy))
                             }
                         }
                     }
@@ -1807,29 +1997,37 @@ fun ZxGradeApp() {
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .pointerInput(brushSizeNorm) {
+                                .pointerInput(brushSizeNorm, imgWForFit, imgHForFit) {
                                     detectDragGestures(
                                         onDragStart = { offset ->
-                                            val nx = (offset.x / max(1, canvasBoxSize.width).toFloat()).coerceIn(0f, 1f)
-                                            val ny = (offset.y / max(1, canvasBoxSize.height).toFloat()).coerceIn(0f, 1f)
-                                            eraseMaskPoints = eraseMaskPoints + (Offset(nx, ny) to brushSizeNorm)
+                                            val fit = computeFitRect(canvasBoxSize.width.toFloat(), canvasBoxSize.height.toFloat(), imgWForFit, imgHForFit)
+                                            if (offset.x in fit.left..(fit.left + fit.width) && offset.y in fit.top..(fit.top + fit.height)) {
+                                                val nx = ((offset.x - fit.left) / max(1f, fit.width)).coerceIn(0f, 1f)
+                                                val ny = ((offset.y - fit.top) / max(1f, fit.height)).coerceIn(0f, 1f)
+                                                eraseMaskPoints = eraseMaskPoints + (Offset(nx, ny) to brushSizeNorm)
+                                            }
                                         },
                                         onDrag = { change, _ ->
                                             change.consume()
-                                            val nx = (change.position.x / max(1, canvasBoxSize.width).toFloat()).coerceIn(0f, 1f)
-                                            val ny = (change.position.y / max(1, canvasBoxSize.height).toFloat()).coerceIn(0f, 1f)
-                                            eraseMaskPoints = eraseMaskPoints + (Offset(nx, ny) to brushSizeNorm)
+                                            val fit = computeFitRect(canvasBoxSize.width.toFloat(), canvasBoxSize.height.toFloat(), imgWForFit, imgHForFit)
+                                            val p = change.position
+                                            if (p.x in fit.left..(fit.left + fit.width) && p.y in fit.top..(fit.top + fit.height)) {
+                                                val nx = ((p.x - fit.left) / max(1f, fit.width)).coerceIn(0f, 1f)
+                                                val ny = ((p.y - fit.top) / max(1f, fit.height)).coerceIn(0f, 1f)
+                                                eraseMaskPoints = eraseMaskPoints + (Offset(nx, ny) to brushSizeNorm)
+                                            }
                                         }
                                     )
                                 }
                         ) {
                             Canvas(modifier = Modifier.fillMaxSize()) {
-                                val minD = size.minDimension
+                                val fit = computeFitRect(size.width, size.height, imgWForFit, imgHForFit)
+                                val minD = min(fit.width, fit.height)
                                 for ((pt, rNorm) in eraseMaskPoints) {
                                     drawCircle(
                                         color = AccentCrimson.copy(alpha = 0.45f),
                                         radius = rNorm * minD,
-                                        center = Offset(pt.x * size.width, pt.y * size.height)
+                                        center = Offset(fit.left + pt.x * fit.width, fit.top + pt.y * fit.height)
                                     )
                                 }
                             }
@@ -2231,8 +2429,95 @@ fun ZxGradeApp() {
                             Spacer(modifier = Modifier.height(8.dp))
 
                             if (activeAiTool == AiTool.BOKEH) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 6.dp)) {
+                                    BokehMode.values().forEach { bm ->
+                                        val active = bm == editState.bokehMode
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(if (active) BgChip else Color.Transparent)
+                                                .border(1.dp, if (active) AccentCrimson else BorderLine, RoundedCornerShape(8.dp))
+                                                .clickable {
+                                                    editState = editState.copy(bokehMode = bm)
+                                                    if (bm == BokehMode.SUBJECT && subjectMaskBitmap == null && !isSegmenting) {
+                                                        val src = geomPreview ?: previewSource
+                                                        if (src != null) {
+                                                            isSegmenting = true
+                                                            aiProgressText = "Mendeteksi subjek (ML Kit)..."
+                                                            runSubjectSegmentation(
+                                                                bitmap = src,
+                                                                onSuccess = { mask ->
+                                                                    subjectMaskBitmap = mask
+                                                                    glRenderer.setSubjectMaskBitmap(mask)
+                                                                    glSurfaceView?.requestRender()
+                                                                    if (editState.bokehStrength < 1f) {
+                                                                        editState = editState.copy(bokehStrength = 55f)
+                                                                    }
+                                                                    isSegmenting = false
+                                                                    bannerState = ExportBannerState("Subjek terdeteksi", "Atur kekuatan blur & feather di bawah")
+                                                                },
+                                                                onError = { err ->
+                                                                    isSegmenting = false
+                                                                    editState = editState.copy(bokehMode = BokehMode.RADIAL)
+                                                                    bannerState = ExportBannerState("Detek subjek gagal", err, isError = true)
+                                                                }
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                .padding(vertical = 5.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(bm.label, fontSize = 10.sp, color = if (active) TextInk else TextMuted, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal)
+                                        }
+                                    }
+                                }
+
+                                if (editState.bokehMode == BokehMode.SUBJECT) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = if (subjectMaskBitmap != null) "Mask subjek siap" else "Subjek belum dideteksi",
+                                            fontSize = 10.sp,
+                                            color = if (subjectMaskBitmap != null) AccentGreen else TextMuted
+                                        )
+                                        Text(
+                                            text = if (isSegmenting) "Memproses..." else "Deteksi Ulang",
+                                            fontSize = 10.sp,
+                                            color = AccentCrimson,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.clickable(enabled = !isSegmenting) {
+                                                val src = geomPreview ?: previewSource ?: return@clickable
+                                                isSegmenting = true
+                                                aiProgressText = "Mendeteksi subjek (ML Kit)..."
+                                                runSubjectSegmentation(
+                                                    bitmap = src,
+                                                    onSuccess = { mask ->
+                                                        subjectMaskBitmap = mask
+                                                        glRenderer.setSubjectMaskBitmap(mask)
+                                                        glSurfaceView?.requestRender()
+                                                        if (editState.bokehStrength < 1f) {
+                                                            editState = editState.copy(bokehStrength = 55f)
+                                                        }
+                                                        isSegmenting = false
+                                                        bannerState = ExportBannerState("Subjek terdeteksi", "Atur kekuatan blur & feather di bawah")
+                                                    },
+                                                    onError = { err ->
+                                                        isSegmenting = false
+                                                        bannerState = ExportBannerState("Detek subjek gagal", err, isError = true)
+                                                    }
+                                                )
+                                            }
+                                        )
+                                    }
+                                }
+
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                    Text("Kekuatan Bokeh (ketuk foto utk fokus)", fontSize = 11.sp, color = TextInk)
+                                    Text(if (editState.bokehMode == BokehMode.SUBJECT) "Kekuatan Bokeh" else "Kekuatan Bokeh (ketuk foto utk fokus)", fontSize = 11.sp, color = TextInk)
                                     Text("${editState.bokehStrength.roundToInt()}%", fontSize = 11.sp, color = TextMuted)
                                 }
                                 Slider(
@@ -2243,22 +2528,24 @@ fun ZxGradeApp() {
                                     modifier = Modifier.height(28.dp)
                                 )
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                            Text("Radius Fokus", fontSize = 10.sp, color = TextMuted)
-                                            Text("${editState.bokehRadius.roundToInt()}%", fontSize = 10.sp, color = TextInk)
+                                    if (editState.bokehMode == BokehMode.RADIAL) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                                Text("Radius Fokus", fontSize = 10.sp, color = TextMuted)
+                                                Text("${editState.bokehRadius.roundToInt()}%", fontSize = 10.sp, color = TextInk)
+                                            }
+                                            Slider(
+                                                value = editState.bokehRadius,
+                                                onValueChange = { editState = editState.copy(bokehRadius = it) },
+                                                valueRange = 10f..75f,
+                                                colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine),
+                                                modifier = Modifier.height(26.dp)
+                                            )
                                         }
-                                        Slider(
-                                            value = editState.bokehRadius,
-                                            onValueChange = { editState = editState.copy(bokehRadius = it) },
-                                            valueRange = 10f..75f,
-                                            colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine),
-                                            modifier = Modifier.height(26.dp)
-                                        )
                                     }
                                     Column(modifier = Modifier.weight(1f)) {
                                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                            Text("Feather", fontSize = 10.sp, color = TextMuted)
+                                            Text("Feather (Kehalusan Tepi)", fontSize = 10.sp, color = TextMuted)
                                             Text("${editState.bokehFeather.roundToInt()}%", fontSize = 10.sp, color = TextInk)
                                         }
                                         Slider(
@@ -2322,6 +2609,8 @@ fun ZxGradeApp() {
                                                 previewSource = prev
                                                 geomPreview = prev
                                                 eraseMaskPoints = emptyList()
+                                                subjectMaskBitmap = null
+                                                glRenderer.setSubjectMaskBitmap(null)
                                                 glRenderer.setBitmap(prev)
                                                 glSurfaceView?.requestRender()
                                                 isProcessingAi = false
@@ -2470,7 +2759,7 @@ fun ZxGradeApp() {
                                 scope.launch {
                                     exportStage = "Memproses gambar..."
                                     val result = withContext(Dispatchers.Default) {
-                                        renderAndSaveImage(context, currentBitmap, editState, selectedFormat, selectedQuality)
+                                        renderAndSaveImage(context, currentBitmap, editState, selectedFormat, selectedQuality, subjectMaskBitmap)
                                     }
                                     isExporting = false
                                     bannerState = if (result.success) {
@@ -2493,7 +2782,7 @@ fun ZxGradeApp() {
         }
 
         // Processing overlay (Export or AI Erase)
-        if (isExporting || isProcessingAi) {
+        if (isExporting || isProcessingAi || isSegmenting) {
             Dialog(onDismissRequest = {}, properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false)) {
                 Column(
                     modifier = Modifier
@@ -2506,7 +2795,7 @@ fun ZxGradeApp() {
                 ) {
                     CircularProgressIndicator(color = AccentCrimson, trackColor = BorderLine, strokeWidth = 3.dp, modifier = Modifier.size(34.dp))
                     Spacer(modifier = Modifier.height(14.dp))
-                    Text(if (isProcessingAi) "Menghapus objek..." else "Memproses ekspor...", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextInk)
+                    Text(when { isSegmenting -> aiProgressText; isProcessingAi -> "Menghapus objek..."; else -> "Memproses ekspor..." }, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = TextInk)
                     if (!isProcessingAi && exportStage.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(exportStage, fontSize = 12.sp, color = TextMuted)
