@@ -1,5 +1,4 @@
 ZX Grade v1.5.5-beta (versionCode 29)
 - Berbasis proyek utuh ZX-Grade-Android-v1.5.4.zip
 - Menu garis tiga di Home: v1.5.5-beta, Developer by zx-image, Gmail keluhan (jek31570000@gmail.com), IG, TikTok + tombol Salin
-- Fitur donasi: dihapus/ditunda
 - Ekspor Foto: Resolusi Asli, format JPEG / PNG / WebP, kualitas JPEG 100% / 90% / 80%, tipografi lebih ringkas
