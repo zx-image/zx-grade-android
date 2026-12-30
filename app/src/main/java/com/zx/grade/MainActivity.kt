@@ -11,6 +11,9 @@ import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.net.Uri
+import android.opengl.GLES20
+import android.opengl.GLSurfaceView
+import android.opengl.GLUtils
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -43,9 +46,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
@@ -53,8 +61,11 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.exifinterface.media.ExifInterface
@@ -65,7 +76,12 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import java.util.Locale
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -77,21 +93,30 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-private val BgCanvas = Color(0xFF121214)
-private val BgSurface = Color(0xFF18181B)
-private val BgChip = Color(0xFF232328)
-private val BorderLine = Color(0xFF2B2B30)
-private val TextInk = Color(0xFFEDEDEF)
-private val TextMuted = Color(0xFFA1A1AA)
-private val AccentCrimson = Color(0xFF9E1C28)
+private val BgCanvas = Color(0xFF0E0E11)
+private val BgSurface = Color(0xFF16161A)
+private val BgSurfaceAlt = Color(0xFF1C1C21)
+private val BgChip = Color(0xFF23232A)
+private val BorderLine = Color(0xFF2B2B33)
+private val TextInk = Color(0xFFF2F2F5)
+private val TextMuted = Color(0xFF9C9CA8)
+private val AccentCrimson = Color(0xFFB31E2D)
+private val AccentCrimsonSoft = Color(0xFF9E1C28)
 private val AccentGreen = Color(0xFF2F855A)
+private val AccentAmber = Color(0xFFD97706)
+
+private enum class RenderEngine(val label: String) {
+    GPU_GL("GPU"),
+    CPU("CPU")
+}
 
 private enum class EditorTab(val label: String) {
     BASIC("Dasar"),
     HSL("HSL"),
     WHEEL("Wheel"),
     DETAIL("Detail"),
-    CROP("Rasio & Putar")
+    CROP("Rasio"),
+    AI("AI")
 }
 
 private enum class GradeParam(val label: String) {
@@ -150,16 +175,25 @@ private data class HslAdjustment(
 }
 
 private data class WheelAdjustment(
-    val hue: Float = 0f,        // 0..360
-    val amount: Float = 0f      // 0..1
+    val hue: Float = 0f,       // 0..360
+    val amount: Float = 0f,    // 0..1
+    val luminance: Float = 0f  // -100..100 (Lightroom-style wheel luminance)
 ) {
-    fun isModified(): Boolean = amount > 0.01f
+    fun isModified(): Boolean = amount > 0.01f || abs(luminance) > 0.5f
 }
 
 private data class ExportBannerState(
     val title: String,
     val detail: String,
     val isError: Boolean = false
+)
+
+private data class GeometryKey(
+    val aspectPreset: AspectPreset,
+    val customW: String,
+    val customH: String,
+    val baseRotationDeg: Int,
+    val fineRotationDeg: Float
 )
 
 private data class EditState(
@@ -175,12 +209,16 @@ private data class EditState(
     val shadowWheel: WheelAdjustment = WheelAdjustment(),
     val midtoneWheel: WheelAdjustment = WheelAdjustment(),
     val highlightWheel: WheelAdjustment = WheelAdjustment(),
+    val wheelBlending: Float = 50f,  // 0..100 (default 50 like Lightroom)
+    val wheelBalance: Float = 0f,    // -100..100 (shift toward shadows or highlights)
     val aspectPreset: AspectPreset = AspectPreset.ORIGINAL,
     val customW: String = "4",
     val customH: String = "5",
-    val baseRotationDeg: Int = 0, // 0, 90, 180, 270
-    val fineRotationDeg: Float = 0f // -45..45
+    val baseRotationDeg: Int = 0,
+    val fineRotationDeg: Float = 0f
 ) {
+    fun geometryKey(): GeometryKey = GeometryKey(aspectPreset, customW, customH, baseRotationDeg, fineRotationDeg)
+
     fun getBasic(param: GradeParam): Float = when (param) {
         GradeParam.EXPOSURE -> exposure
         GradeParam.CONTRAST -> contrast
@@ -233,7 +271,7 @@ private data class EditState(
         }
     }
 
-    fun hasBasicOrColorChanges(): Boolean {
+    fun hasColorChanges(): Boolean {
         return exposure != 0f || contrast != 0f || highlights != 0f ||
             shadows != 0f || saturation != 0f || warmth != 0f ||
             sharpen != 0f || clarity != 0f ||
@@ -242,16 +280,507 @@ private data class EditState(
     }
 
     fun isDefault(): Boolean {
-        return !hasBasicOrColorChanges() &&
+        return !hasColorChanges() &&
+            wheelBlending == 50f && wheelBalance == 0f &&
             aspectPreset == AspectPreset.ORIGINAL &&
             baseRotationDeg == 0 && fineRotationDeg == 0f
     }
 }
 
+// =========================================================================
+// CUSTOM VECTOR ICONS (Lightweight, Zero extra Gradle deps)
+// =========================================================================
+
+@Composable
+private fun ZxLogoMark(size: Dp = 26.dp, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier.size(size)) {
+        val w = this.size.width
+        val h = this.size.height
+        val r = min(w, h) * 0.44f
+        val c = Offset(w / 2f, h / 2f)
+        drawCircle(
+            brush = Brush.sweepGradient(
+                listOf(
+                    Color(0xFFB31E2D),
+                    Color(0xFFD97706),
+                    Color(0xFF00ACC1),
+                    Color(0xFF1E88E5),
+                    Color(0xFFB31E2D)
+                ),
+                center = c
+            ),
+            radius = r,
+            center = c,
+            style = Stroke(width = w * 0.11f)
+        )
+        drawCircle(
+            color = AccentCrimson,
+            radius = r * 0.34f,
+            center = c
+        )
+    }
+}
+
+@Composable
+private fun TabVectorIcon(
+    tab: EditorTab,
+    tint: Color,
+    modifier: Modifier = Modifier.size(16.dp)
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val stroke = Stroke(width = w * 0.105f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        when (tab) {
+            EditorTab.BASIC -> {
+                // 3 horizontal sliders
+                drawLine(tint, Offset(w * 0.12f, h * 0.25f), Offset(w * 0.88f, h * 0.25f), strokeWidth = w * 0.095f, cap = StrokeCap.Round)
+                drawCircle(tint, radius = w * 0.11f, center = Offset(w * 0.38f, h * 0.25f))
+                drawLine(tint, Offset(w * 0.12f, h * 0.52f), Offset(w * 0.88f, h * 0.52f), strokeWidth = w * 0.095f, cap = StrokeCap.Round)
+                drawCircle(tint, radius = w * 0.11f, center = Offset(w * 0.68f, h * 0.52f))
+                drawLine(tint, Offset(w * 0.12f, h * 0.79f), Offset(w * 0.88f, h * 0.79f), strokeWidth = w * 0.095f, cap = StrokeCap.Round)
+                drawCircle(tint, radius = w * 0.11f, center = Offset(w * 0.30f, h * 0.79f))
+            }
+            EditorTab.HSL -> {
+                // 3 overlapping color dots
+                drawCircle(Color(0xFFE53935), radius = w * 0.22f, center = Offset(w * 0.50f, h * 0.31f))
+                drawCircle(Color(0xFF43A047), radius = w * 0.22f, center = Offset(w * 0.31f, h * 0.67f))
+                drawCircle(Color(0xFF1E88E5), radius = w * 0.22f, center = Offset(w * 0.69f, h * 0.67f))
+            }
+            EditorTab.WHEEL -> {
+                // Color grading ring + crosshair
+                val c = Offset(w / 2f, h / 2f)
+                drawCircle(
+                    brush = Brush.sweepGradient(
+                        listOf(Color.Red, Color.Yellow, Color.Green, Color.Cyan, Color.Blue, Color.Magenta, Color.Red),
+                        center = c
+                    ),
+                    radius = w * 0.39f,
+                    center = c,
+                    style = Stroke(width = w * 0.14f)
+                )
+                drawCircle(tint, radius = w * 0.08f, center = c)
+            }
+            EditorTab.DETAIL -> {
+                // Sharpness triangle prism
+                val path = Path().apply {
+                    moveTo(w * 0.5f, h * 0.15f)
+                    lineTo(w * 0.86f, h * 0.82f)
+                    lineTo(w * 0.14f, h * 0.82f)
+                    close()
+                }
+                drawPath(path, color = tint, style = stroke)
+                drawLine(tint, Offset(w * 0.5f, h * 0.18f), Offset(w * 0.5f, h * 0.82f), strokeWidth = w * 0.08f)
+            }
+            EditorTab.CROP -> {
+                // Crop frame brackets
+                val path = Path().apply {
+                    moveTo(w * 0.28f, h * 0.10f)
+                    lineTo(w * 0.28f, h * 0.72f)
+                    lineTo(w * 0.90f, h * 0.72f)
+                }
+                drawPath(path, color = tint, style = stroke)
+                val path2 = Path().apply {
+                    moveTo(w * 0.10f, h * 0.28f)
+                    lineTo(w * 0.72f, h * 0.28f)
+                    lineTo(w * 0.72f, h * 0.90f)
+                }
+                drawPath(path2, color = tint, style = stroke)
+            }
+            EditorTab.AI -> {
+                // 4-point sparkle star
+                val star = Path().apply {
+                    moveTo(w * 0.5f, h * 0.08f)
+                    quadraticBezierTo(w * 0.55f, h * 0.45f, w * 0.92f, h * 0.5f)
+                    quadraticBezierTo(w * 0.55f, h * 0.55f, w * 0.5f, h * 0.92f)
+                    quadraticBezierTo(w * 0.45f, h * 0.55f, w * 0.08f, h * 0.5f)
+                    quadraticBezierTo(w * 0.45f, h * 0.45f, w * 0.5f, h * 0.08f)
+                    close()
+                }
+                drawPath(star, color = tint)
+            }
+        }
+    }
+}
+
+// =========================================================================
+// OPENGL ES 2.0 REAL-TIME GPU SHADER ENGINE
+// =========================================================================
+
+private const val VERTEX_SHADER_SRC = """
+attribute vec4 aPosition;
+attribute vec2 aTexCoord;
+varying vec2 vTexCoord;
+void main() {
+    gl_Position = aPosition;
+    vTexCoord = aTexCoord;
+}
+"""
+
+private const val FRAGMENT_SHADER_SRC = """
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+
+varying vec2 vTexCoord;
+uniform sampler2D uTexture;
+uniform vec2 uTexelSize;
+uniform float uBypass;
+
+uniform float uExposure;
+uniform float uContrast;
+uniform float uHighlights;
+uniform float uShadows;
+uniform float uSaturation;
+uniform float uWarmth;
+uniform float uClarity;
+uniform float uSharpen;
+
+uniform vec3 uHsl[8];
+uniform vec3 uWheelShadow;
+uniform vec3 uWheelMid;
+uniform vec3 uWheelHigh;
+uniform float uWheelLumShadow;
+uniform float uWheelLumMid;
+uniform float uWheelLumHigh;
+uniform float uWheelBlending;
+uniform float uWheelBalance;
+
+vec3 rgb2hsv(vec3 c) {
+    vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+    vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+    float d = q.x - min(q.w, q.y);
+    float e = 1.0e-10;
+    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+vec3 hsv2rgb(vec3 c) {
+    vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+
+void applyHslBand(float hue, float center, vec3 adj, inout float dH, inout float dS, inout float dL) {
+    float diff = abs(hue - center);
+    if (diff > 180.0) diff = 360.0 - diff;
+    if (diff < 35.0) {
+        float w = 1.0 - (diff / 35.0);
+        dH += (adj.x * 35.0) * w;
+        dS += (adj.y * 0.65) * w;
+        dL += (adj.z * 0.35) * w;
+    }
+}
+
+void main() {
+    vec4 baseSample = texture2D(uTexture, vTexCoord);
+    vec3 col = baseSample.rgb;
+
+    if (uBypass > 0.5) {
+        gl_FragColor = vec4(col, 1.0);
+        return;
+    }
+
+    // 1. Sharpen (fast 3x3 unsharp mask directly on GPU)
+    if (uSharpen > 0.005) {
+        vec3 n = texture2D(uTexture, vTexCoord + vec2(0.0, -uTexelSize.y)).rgb;
+        vec3 s = texture2D(uTexture, vTexCoord + vec2(0.0, uTexelSize.y)).rgb;
+        vec3 l = texture2D(uTexture, vTexCoord + vec2(-uTexelSize.x, 0.0)).rgb;
+        vec3 r = texture2D(uTexture, vTexCoord + vec2(uTexelSize.x, 0.0)).rgb;
+        vec3 avg = (n + s + l + r) * 0.25;
+        col = clamp(col + (col - avg) * (uSharpen * 1.4), 0.0, 1.0);
+    }
+
+    // 2. Exposure
+    float expGain = pow(2.0, uExposure);
+    col *= expGain;
+
+    // 3. Contrast + Clarity + Highlights + Shadows
+    float contrastScale = 1.0 + uContrast * 0.75 + uClarity * 0.20;
+    float highlightScale = 1.0 + uHighlights * 0.25;
+    float shadowLift = uShadows * (42.0 / 255.0);
+    col = (col - 0.5) * contrastScale + 0.5;
+    col = col * highlightScale + shadowLift;
+    col = clamp(col, 0.0, 1.0);
+
+    // 4. Saturation
+    float lumBase = dot(col, vec3(0.299, 0.587, 0.114));
+    col = clamp(mix(vec3(lumBase), col, clamp(1.0 + uSaturation, 0.0, 2.0)), 0.0, 1.0);
+
+    // 5. Warmth
+    float wShift = uWarmth * (28.0 / 255.0);
+    col.r += wShift;
+    col.g += wShift * 0.15;
+    col.b -= wShift;
+    col = clamp(col, 0.0, 1.0);
+
+    // 6. 8-Band HSL (unrolled with constant indices for maximum GPU compatibility)
+    vec3 hsv = rgb2hsv(col);
+    float hueDeg = hsv.x * 360.0;
+    float dH = 0.0;
+    float dS = 0.0;
+    float dL = 0.0;
+    applyHslBand(hueDeg, 0.0,   uHsl[0], dH, dS, dL);
+    applyHslBand(hueDeg, 30.0,  uHsl[1], dH, dS, dL);
+    applyHslBand(hueDeg, 60.0,  uHsl[2], dH, dS, dL);
+    applyHslBand(hueDeg, 120.0, uHsl[3], dH, dS, dL);
+    applyHslBand(hueDeg, 180.0, uHsl[4], dH, dS, dL);
+    applyHslBand(hueDeg, 225.0, uHsl[5], dH, dS, dL);
+    applyHslBand(hueDeg, 275.0, uHsl[6], dH, dS, dL);
+    applyHslBand(hueDeg, 325.0, uHsl[7], dH, dS, dL);
+    if (dH != 0.0 || dS != 0.0 || dL != 0.0) {
+        hsv.x = mod(hsv.x + (dH / 360.0) + 1.0, 1.0);
+        hsv.y = clamp(hsv.y + dS, 0.0, 1.0);
+        hsv.z = clamp(hsv.z + dL, 0.0, 1.0);
+        col = hsv2rgb(hsv);
+    }
+
+    // 7. 3-Way Color Wheels + Per-Wheel Luminance + Blending + Balance
+    float lum = dot(col, vec3(0.299, 0.587, 0.114));
+    float balShift = uWheelBalance * 0.25; // shift midpoint
+    float pivot = clamp(0.5 - balShift, 0.15, 0.85);
+    float feather = mix(0.18, 0.65, clamp(uWheelBlending, 0.0, 1.0));
+
+    float wSh = 1.0 - smoothstep(max(0.0, pivot - feather), min(1.0, pivot + feather * 0.35), lum);
+    float wHl = smoothstep(max(0.0, pivot - feather * 0.35), min(1.0, pivot + feather), lum);
+    float wMid = clamp(1.0 - abs(lum - pivot) / max(0.15, feather), 0.0, 1.0);
+
+    vec3 wheelColorShift = uWheelShadow * wSh + uWheelMid * wMid + uWheelHigh * wHl;
+    float wheelLumShift = uWheelLumShadow * wSh + uWheelLumMid * wMid + uWheelLumHigh * wHl;
+
+    col = clamp(col + wheelColorShift + vec3(wheelLumShift), 0.0, 1.0);
+    gl_FragColor = vec4(col, 1.0);
+}
+"""
+
+private fun wheelToRgbDelta(wheel: WheelAdjustment, strength: Float): FloatArray {
+    if (wheel.amount <= 0.01f) return floatArrayOf(0f, 0f, 0f)
+    val color = AndroidColor.HSVToColor(floatArrayOf(wheel.hue, 1f, 1f))
+    val r = AndroidColor.red(color) / 255f - 0.5f
+    val g = AndroidColor.green(color) / 255f - 0.5f
+    val b = AndroidColor.blue(color) / 255f - 0.5f
+    val scale = wheel.amount * strength
+    return floatArrayOf(r * scale, g * scale, b * scale)
+}
+
+private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
+    private var program = 0
+    private var textureId = 0
+    private var pendingBitmap: Bitmap? = null
+    private var texW = 1
+    private var texH = 1
+    private var viewW = 1
+    private var viewH = 1
+
+    @Volatile
+    var editState: EditState = EditState()
+    @Volatile
+    var bypass: Boolean = false
+
+    private val quadVertices = floatArrayOf(
+        -1f, -1f, 0f, 1f,
+         1f, -1f, 1f, 1f,
+        -1f,  1f, 0f, 0f,
+         1f,  1f, 1f, 0f
+    )
+    private val vertexBuffer: FloatBuffer = ByteBuffer
+        .allocateDirect(quadVertices.size * 4)
+        .order(ByteOrder.nativeOrder())
+        .asFloatBuffer()
+        .apply {
+            put(quadVertices)
+            position(0)
+        }
+
+    // Uniform handles
+    private var aPositionLoc = 0
+    private var aTexCoordLoc = 0
+    private var uTextureLoc = 0
+    private var uTexelSizeLoc = 0
+    private var uBypassLoc = 0
+    private var uExposureLoc = 0
+    private var uContrastLoc = 0
+    private var uHighlightsLoc = 0
+    private var uShadowsLoc = 0
+    private var uSaturationLoc = 0
+    private var uWarmthLoc = 0
+    private var uClarityLoc = 0
+    private var uSharpenLoc = 0
+    private var uHslLoc = 0
+    private var uWheelShadowLoc = 0
+    private var uWheelMidLoc = 0
+    private var uWheelHighLoc = 0
+    private var uWheelLumShadowLoc = 0
+    private var uWheelLumMidLoc = 0
+    private var uWheelLumHighLoc = 0
+    private var uWheelBlendingLoc = 0
+    private var uWheelBalanceLoc = 0
+
+    private val hslBuffer = FloatArray(24)
+
+    fun setBitmap(bmp: Bitmap) {
+        synchronized(this) {
+            pendingBitmap = bmp
+        }
+    }
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        GLES20.glClearColor(0.086f, 0.086f, 0.102f, 1f)
+        val vs = compileShader(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER_SRC)
+        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER_SRC)
+        program = GLES20.glCreateProgram()
+        GLES20.glAttachShader(program, vs)
+        GLES20.glAttachShader(program, fs)
+        GLES20.glLinkProgram(program)
+
+        aPositionLoc = GLES20.glGetAttribLocation(program, "aPosition")
+        aTexCoordLoc = GLES20.glGetAttribLocation(program, "aTexCoord")
+        uTextureLoc = GLES20.glGetUniformLocation(program, "uTexture")
+        uTexelSizeLoc = GLES20.glGetUniformLocation(program, "uTexelSize")
+        uBypassLoc = GLES20.glGetUniformLocation(program, "uBypass")
+        uExposureLoc = GLES20.glGetUniformLocation(program, "uExposure")
+        uContrastLoc = GLES20.glGetUniformLocation(program, "uContrast")
+        uHighlightsLoc = GLES20.glGetUniformLocation(program, "uHighlights")
+        uShadowsLoc = GLES20.glGetUniformLocation(program, "uShadows")
+        uSaturationLoc = GLES20.glGetUniformLocation(program, "uSaturation")
+        uWarmthLoc = GLES20.glGetUniformLocation(program, "uWarmth")
+        uClarityLoc = GLES20.glGetUniformLocation(program, "uClarity")
+        uSharpenLoc = GLES20.glGetUniformLocation(program, "uSharpen")
+        uHslLoc = GLES20.glGetUniformLocation(program, "uHsl")
+        uWheelShadowLoc = GLES20.glGetUniformLocation(program, "uWheelShadow")
+        uWheelMidLoc = GLES20.glGetUniformLocation(program, "uWheelMid")
+        uWheelHighLoc = GLES20.glGetUniformLocation(program, "uWheelHigh")
+        uWheelLumShadowLoc = GLES20.glGetUniformLocation(program, "uWheelLumShadow")
+        uWheelLumMidLoc = GLES20.glGetUniformLocation(program, "uWheelLumMid")
+        uWheelLumHighLoc = GLES20.glGetUniformLocation(program, "uWheelLumHigh")
+        uWheelBlendingLoc = GLES20.glGetUniformLocation(program, "uWheelBlending")
+        uWheelBalanceLoc = GLES20.glGetUniformLocation(program, "uWheelBalance")
+
+        val textures = IntArray(1)
+        GLES20.glGenTextures(1, textures, 0)
+        textureId = textures[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        viewW = max(1, width)
+        viewH = max(1, height)
+        GLES20.glViewport(0, 0, viewW, viewH)
+        updateFitQuad()
+    }
+
+    private fun updateFitQuad() {
+        val imgAspect = texW.toFloat() / max(1, texH).toFloat()
+        val viewAspect = viewW.toFloat() / max(1, viewH).toFloat()
+        val sx: Float
+        val sy: Float
+        if (imgAspect > viewAspect) {
+            sx = 1f
+            sy = viewAspect / imgAspect
+        } else {
+            sx = imgAspect / viewAspect
+            sy = 1f
+        }
+        quadVertices[0] = -sx; quadVertices[1] = -sy
+        quadVertices[4] =  sx; quadVertices[5] = -sy
+        quadVertices[8] = -sx; quadVertices[9] =  sy
+        quadVertices[12] = sx; quadVertices[13] = sy
+        vertexBuffer.position(0)
+        vertexBuffer.put(quadVertices)
+        vertexBuffer.position(0)
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+        val toUpload: Bitmap? = synchronized(this) {
+            val b = pendingBitmap
+            pendingBitmap = null
+            b
+        }
+        if (toUpload != null && !toUpload.isRecycled) {
+            texW = max(1, toUpload.width)
+            texH = max(1, toUpload.height)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, toUpload, 0)
+            updateFitQuad()
+        }
+
+        if (program == 0 || textureId == 0) return
+
+        val s = editState
+        GLES20.glUseProgram(program)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+        GLES20.glUniform1i(uTextureLoc, 0)
+        GLES20.glUniform2f(uTexelSizeLoc, 1f / texW.toFloat(), 1f / texH.toFloat())
+        GLES20.glUniform1f(uBypassLoc, if (bypass) 1f else 0f)
+
+        GLES20.glUniform1f(uExposureLoc, s.exposure / 100f)
+        GLES20.glUniform1f(uContrastLoc, s.contrast / 100f)
+        GLES20.glUniform1f(uHighlightsLoc, s.highlights / 100f)
+        GLES20.glUniform1f(uShadowsLoc, s.shadows / 100f)
+        GLES20.glUniform1f(uSaturationLoc, s.saturation / 100f)
+        GLES20.glUniform1f(uWarmthLoc, s.warmth / 100f)
+        GLES20.glUniform1f(uClarityLoc, s.clarity / 100f)
+        GLES20.glUniform1f(uSharpenLoc, s.sharpen / 100f)
+
+        val hslOrder = HslColor.values()
+        for (i in hslOrder.indices) {
+            val adj = s.hsl[hslOrder[i]] ?: HslAdjustment()
+            hslBuffer[i * 3] = adj.hue / 100f
+            hslBuffer[i * 3 + 1] = adj.sat / 100f
+            hslBuffer[i * 3 + 2] = adj.lum / 100f
+        }
+        GLES20.glUniform3fv(uHslLoc, 8, hslBuffer, 0)
+
+        val shD = wheelToRgbDelta(s.shadowWheel, 0.28f)
+        val mdD = wheelToRgbDelta(s.midtoneWheel, 0.22f)
+        val hlD = wheelToRgbDelta(s.highlightWheel, 0.28f)
+        GLES20.glUniform3f(uWheelShadowLoc, shD[0], shD[1], shD[2])
+        GLES20.glUniform3f(uWheelMidLoc, mdD[0], mdD[1], mdD[2])
+        GLES20.glUniform3f(uWheelHighLoc, hlD[0], hlD[1], hlD[2])
+        GLES20.glUniform1f(uWheelLumShadowLoc, (s.shadowWheel.luminance / 100f) * 0.28f)
+        GLES20.glUniform1f(uWheelLumMidLoc, (s.midtoneWheel.luminance / 100f) * 0.28f)
+        GLES20.glUniform1f(uWheelLumHighLoc, (s.highlightWheel.luminance / 100f) * 0.28f)
+        GLES20.glUniform1f(uWheelBlendingLoc, s.wheelBlending / 100f)
+        GLES20.glUniform1f(uWheelBalanceLoc, s.wheelBalance / 100f)
+
+        vertexBuffer.position(0)
+        GLES20.glEnableVertexAttribArray(aPositionLoc)
+        GLES20.glVertexAttribPointer(aPositionLoc, 2, GLES20.GL_FLOAT, false, 16, vertexBuffer)
+
+        vertexBuffer.position(2)
+        GLES20.glEnableVertexAttribArray(aTexCoordLoc)
+        GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, 16, vertexBuffer)
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+        GLES20.glDisableVertexAttribArray(aPositionLoc)
+        GLES20.glDisableVertexAttribArray(aTexCoordLoc)
+    }
+
+    private fun compileShader(type: Int, src: String): Int {
+        val shader = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(shader, src)
+        GLES20.glCompileShader(shader)
+        return shader
+    }
+}
+
+// =========================================================================
+// CPU PIPELINE (Used for Full-Resolution Export & CPU Fallback Mode)
+// =========================================================================
+
 private fun buildAndroidColorMatrix(state: EditState): AndroidColorMatrix {
     val combined = AndroidColorMatrix()
-
-    // 1. Exposure
     val expGain = 2f.pow(state.exposure / 100f)
     combined.postConcat(
         AndroidColorMatrix(
@@ -263,8 +792,6 @@ private fun buildAndroidColorMatrix(state: EditState): AndroidColorMatrix {
             )
         )
     )
-
-    // 2. Contrast + Shadows + Highlights + Clarity
     val clarityBoost = (state.clarity / 100f) * 0.2f
     val contrastScale = 1f + (state.contrast / 100f) * 0.75f + clarityBoost
     val contrastTranslate = 128f * (1f - contrastScale)
@@ -282,13 +809,10 @@ private fun buildAndroidColorMatrix(state: EditState): AndroidColorMatrix {
             )
         )
     )
-
-    // 3. Saturation
     val satMatrix = AndroidColorMatrix()
     satMatrix.setSaturation((1f + state.saturation / 100f).coerceIn(0f, 2f))
     combined.postConcat(satMatrix)
 
-    // 4. Warmth
     val w = (state.warmth / 100f) * 28f
     combined.postConcat(
         AndroidColorMatrix(
@@ -300,26 +824,20 @@ private fun buildAndroidColorMatrix(state: EditState): AndroidColorMatrix {
             )
         )
     )
-
     return combined
 }
 
-private fun wheelToRgbDelta(wheel: WheelAdjustment, strength: Float): FloatArray {
-    if (!wheel.isModified()) return floatArrayOf(0f, 0f, 0f)
-    val color = AndroidColor.HSVToColor(floatArrayOf(wheel.hue, 1f, 1f))
-    val r = AndroidColor.red(color) / 255f - 0.5f
-    val g = AndroidColor.green(color) / 255f - 0.5f
-    val b = AndroidColor.blue(color) / 255f - 0.5f
-    val scale = wheel.amount * strength
-    return floatArrayOf(r * scale, g * scale, b * scale)
+private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
+    val denom = (edge1 - edge0).coerceAtLeast(0.0001f)
+    val t = ((x - edge0) / denom).coerceIn(0f, 1f)
+    return t * t * (3f - 2f * t)
 }
 
 private fun applyGeometry(source: Bitmap, state: EditState): Bitmap {
     val totalAngle = (state.baseRotationDeg + state.fineRotationDeg)
     val rotated = if (abs(totalAngle) > 0.05f) {
         val m = Matrix().apply { postRotate(totalAngle) }
-        val rBmp = Bitmap.createBitmap(source, 0, 0, source.width, source.height, m, true)
-        rBmp
+        Bitmap.createBitmap(source, 0, 0, source.width, source.height, m, true)
     } else {
         source
     }
@@ -347,12 +865,10 @@ private fun applyGeometry(source: Bitmap, state: EditState): Bitmap {
 }
 
 private fun applyFullPipeline(source: Bitmap, state: EditState): Bitmap {
-    // 1. Apply geometry (rotation + crop ratio)
     val geomBmp = applyGeometry(source, state)
     val w = geomBmp.width
     val h = geomBmp.height
 
-    // 2. Apply ColorMatrix (Basic Grading)
     val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
     val canvas = AndroidCanvas(out)
     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -364,17 +880,23 @@ private fun applyFullPipeline(source: Bitmap, state: EditState): Bitmap {
     val needHsl = state.hsl.values.any { it.isModified() }
     val needWheel = state.shadowWheel.isModified() || state.midtoneWheel.isModified() || state.highlightWheel.isModified()
     val needSharpen = state.sharpen > 0.5f
-
     if (!needHsl && !needWheel && !needSharpen) return out
 
     val pixels = IntArray(w * h)
     out.getPixels(pixels, 0, w, 0, 0, w, h)
 
-    // 3. Apply HSL & Color Wheels per pixel
     if (needHsl || needWheel) {
-        val shDelta = wheelToRgbDelta(state.shadowWheel, 70f)
-        val mdDelta = wheelToRgbDelta(state.midtoneWheel, 55f)
-        val hlDelta = wheelToRgbDelta(state.highlightWheel, 70f)
+        val shDelta = wheelToRgbDelta(state.shadowWheel, 71f)
+        val mdDelta = wheelToRgbDelta(state.midtoneWheel, 56f)
+        val hlDelta = wheelToRgbDelta(state.highlightWheel, 71f)
+        val shLum = (state.shadowWheel.luminance / 100f) * 71f
+        val mdLum = (state.midtoneWheel.luminance / 100f) * 71f
+        val hlLum = (state.highlightWheel.luminance / 100f) * 71f
+
+        val balShift = (state.wheelBalance / 100f) * 0.25f
+        val pivot = (0.5f - balShift).coerceIn(0.15f, 0.85f)
+        val feather = 0.18f + (state.wheelBlending / 100f) * (0.65f - 0.18f)
+
         val hslArray = HslColor.values().map { it.centerHue to (state.hsl[it] ?: HslAdjustment()) }
         val hsv = FloatArray(3)
 
@@ -415,24 +937,20 @@ private fun applyFullPipeline(source: Bitmap, state: EditState): Bitmap {
 
             if (needWheel) {
                 val lum = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
-                val wShadow = (1f - lum).pow(1.6f)
-                val wHighlight = lum.pow(1.6f)
-                val wMid = (1f - abs(lum - 0.5f) * 2f).coerceIn(0f, 1f)
+                val wSh = 1f - smoothstep(max(0f, pivot - feather), min(1f, pivot + feather * 0.35f), lum)
+                val wHl = smoothstep(max(0f, pivot - feather * 0.35f), min(1f, pivot + feather), lum)
+                val wMid = (1f - abs(lum - pivot) / max(0.15f, feather)).coerceIn(0f, 1f)
+                val lumAdd = shLum * wSh + mdLum * wMid + hlLum * wHl
 
-                val nr = (r + shDelta[0] * wShadow + mdDelta[0] * wMid + hlDelta[0] * wHighlight)
-                val ng = (g + shDelta[1] * wShadow + mdDelta[1] * wMid + hlDelta[1] * wHighlight)
-                val nb = (b + shDelta[2] * wShadow + mdDelta[2] * wMid + hlDelta[2] * wHighlight)
-
-                r = nr.roundToInt().coerceIn(0, 255)
-                g = ng.roundToInt().coerceIn(0, 255)
-                b = nb.roundToInt().coerceIn(0, 255)
+                r = (r + shDelta[0] * wSh + mdDelta[0] * wMid + hlDelta[0] * wHl + lumAdd).roundToInt().coerceIn(0, 255)
+                g = (g + shDelta[1] * wSh + mdDelta[1] * wMid + hlDelta[1] * wHl + lumAdd).roundToInt().coerceIn(0, 255)
+                b = (b + shDelta[2] * wSh + mdDelta[2] * wMid + hlDelta[2] * wHl + lumAdd).roundToInt().coerceIn(0, 255)
             }
 
             pixels[i] = a or (r shl 16) or (g shl 8) or b
         }
     }
 
-    // 4. Apply Sharpen (simple unsharp 3x3 kernel)
     if (needSharpen) {
         val amount = (state.sharpen / 100f) * 1.4f
         val srcCopy = pixels.clone()
@@ -445,16 +963,13 @@ private fun applyFullPipeline(source: Bitmap, state: EditState): Bitmap {
                 val bot = srcCopy[idx + w]
                 val lft = srcCopy[idx - 1]
                 val rgt = srcCopy[idx + 1]
-
                 val a = c and 0xFF000000.toInt()
                 val cr = (c shr 16) and 0xFF
                 val cg = (c shr 8) and 0xFF
                 val cb = c and 0xFF
-
                 val ar = (((top shr 16) and 0xFF) + ((bot shr 16) and 0xFF) + ((lft shr 16) and 0xFF) + ((rgt shr 16) and 0xFF)) / 4f
                 val ag = (((top shr 8) and 0xFF) + ((bot shr 8) and 0xFF) + ((lft shr 8) and 0xFF) + ((rgt shr 8) and 0xFF)) / 4f
                 val ab = ((top and 0xFF) + (bot and 0xFF) + (lft and 0xFF) + (rgt and 0xFF)) / 4f
-
                 val nr = (cr + (cr - ar) * amount).roundToInt().coerceIn(0, 255)
                 val ng = (cg + (cg - ag) * amount).roundToInt().coerceIn(0, 255)
                 val nb = (cb + (cb - ab) * amount).roundToInt().coerceIn(0, 255)
@@ -487,9 +1002,8 @@ private fun decodeAutoOrientedBitmap(context: Context, uri: Uri): Pair<Bitmap?, 
             else -> 0
         }
 
-        if (rotationDeg == 0) {
-            raw to 0
-        } else {
+        if (rotationDeg == 0) raw to 0
+        else {
             val m = Matrix().apply { postRotate(rotationDeg.toFloat()) }
             val fixed = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
             if (fixed !== raw) raw.recycle()
@@ -500,7 +1014,7 @@ private fun decodeAutoOrientedBitmap(context: Context, uri: Uri): Pair<Bitmap?, 
     }
 }
 
-private fun makePreviewBitmap(source: Bitmap, maxDim: Int = 960): Bitmap {
+private fun makePreviewBitmap(source: Bitmap, maxDim: Int = 1280): Bitmap {
     val maxSide = max(source.width, source.height)
     if (maxSide <= maxDim) return source
     val scale = maxDim.toFloat() / maxSide.toFloat()
@@ -511,11 +1025,8 @@ private fun makePreviewBitmap(source: Bitmap, maxDim: Int = 960): Bitmap {
 
 private fun formatFileSize(bytes: Int): String {
     val kb = bytes / 1024.0
-    return if (kb >= 1024.0) {
-        String.format(Locale.US, "%.2f MB", kb / 1024.0)
-    } else {
-        String.format(Locale.US, "%.0f KB", kb)
-    }
+    return if (kb >= 1024.0) String.format(Locale.US, "%.2f MB", kb / 1024.0)
+    else String.format(Locale.US, "%.0f KB", kb)
 }
 
 private data class SaveResult(
@@ -538,14 +1049,12 @@ private fun renderAndSaveImage(
         val output = applyFullPipeline(source, state)
         val outW = output.width
         val outH = output.height
-
         val buffer = ByteArrayOutputStream()
         output.compress(Bitmap.CompressFormat.JPEG, quality, buffer)
         val bytes = buffer.toByteArray()
         if (output !== source) output.recycle()
 
         val fileName = "ZXGrade_${System.currentTimeMillis()}.${format.extension}"
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
@@ -556,9 +1065,8 @@ private fun renderAndSaveImage(
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
                 ?: return SaveResult(false, error = "Gagal membuat file di galeri")
-            resolver.openOutputStream(uri)?.use { out ->
-                out.write(bytes)
-            } ?: return SaveResult(false, error = "Tidak dapat menulis stream file")
+            resolver.openOutputStream(uri)?.use { out -> out.write(bytes) }
+                ?: return SaveResult(false, error = "Tidak dapat menulis stream file")
             values.clear()
             values.put(MediaStore.Images.Media.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
@@ -569,18 +1077,9 @@ private fun renderAndSaveImage(
             )
             if (!dir.exists()) dir.mkdirs()
             val file = File(dir, fileName)
-            FileOutputStream(file).use { out ->
-                out.write(bytes)
-            }
+            FileOutputStream(file).use { out -> out.write(bytes) }
         }
-
-        SaveResult(
-            success = true,
-            fileName = fileName,
-            sizeText = formatFileSize(bytes.size),
-            outW = outW,
-            outH = outH
-        )
+        SaveResult(true, fileName, formatFileSize(bytes.size), outW, outH)
     } catch (e: Exception) {
         SaveResult(false, error = e.message ?: "Terjadi kesalahan saat ekspor")
     }
@@ -613,20 +1112,11 @@ private fun ColorWheelPicker(
     modifier: Modifier = Modifier
 ) {
     val wheelColors = remember {
-        listOf(
-            Color.Red,
-            Color.Yellow,
-            Color.Green,
-            Color.Cyan,
-            Color.Blue,
-            Color.Magenta,
-            Color.Red
-        )
+        listOf(Color.Red, Color.Yellow, Color.Green, Color.Cyan, Color.Blue, Color.Magenta, Color.Red)
     }
-
     Box(
         modifier = modifier
-            .size(118.dp)
+            .size(112.dp)
             .pointerInput(Unit) {
                 detectDragGestures { change, _ ->
                     change.consume()
@@ -638,7 +1128,7 @@ private fun ColorWheelPicker(
                     val dist = hypot(dx, dy).coerceAtMost(radius)
                     var angle = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
                     if (angle < 0f) angle += 360f
-                    onChange(WheelAdjustment(hue = angle, amount = (dist / radius).coerceIn(0f, 1f)))
+                    onChange(adjustment.copy(hue = angle, amount = (dist / radius).coerceIn(0f, 1f)))
                 }
             }
             .pointerInput(Unit) {
@@ -651,64 +1141,171 @@ private fun ColorWheelPicker(
                     val dist = hypot(dx, dy).coerceAtMost(radius)
                     var angle = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
                     if (angle < 0f) angle += 360f
-                    onChange(WheelAdjustment(hue = angle, amount = (dist / radius).coerceIn(0f, 1f)))
+                    onChange(adjustment.copy(hue = angle, amount = (dist / radius).coerceIn(0f, 1f)))
                 }
             }
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val radius = size.minDimension / 2f
             val center = Offset(size.width / 2f, size.height / 2f)
-
+            drawCircle(Brush.sweepGradient(wheelColors, center), radius = radius, center = center)
             drawCircle(
-                brush = Brush.sweepGradient(wheelColors, center),
-                radius = radius,
-                center = center
+                Brush.radialGradient(listOf(Color(0xFF28282E), Color.Transparent), center = center, radius = radius),
+                radius = radius, center = center
             )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(Color(0xFF2B2B30), Color.Transparent),
-                    center = center,
-                    radius = radius
-                ),
-                radius = radius,
-                center = center
-            )
-            drawCircle(
-                color = BorderLine,
-                radius = radius,
-                center = center,
-                style = Stroke(width = 2.dp.toPx())
-            )
+            drawCircle(BorderLine, radius = radius, center = center, style = Stroke(width = 2.dp.toPx()))
+            drawLine(Color.White.copy(alpha = 0.22f), Offset(center.x - radius, center.y), Offset(center.x + radius, center.y), strokeWidth = 1.dp.toPx())
+            drawLine(Color.White.copy(alpha = 0.22f), Offset(center.x, center.y - radius), Offset(center.x, center.y + radius), strokeWidth = 1.dp.toPx())
 
-            // Crosshair
-            drawLine(
-                color = Color.White.copy(alpha = 0.2f),
-                start = Offset(center.x - radius, center.y),
-                end = Offset(center.x + radius, center.y),
-                strokeWidth = 1.dp.toPx()
-            )
-            drawLine(
-                color = Color.White.copy(alpha = 0.2f),
-                start = Offset(center.x, center.y - radius),
-                end = Offset(center.x, center.y + radius),
-                strokeWidth = 1.dp.toPx()
-            )
-
-            // Indicator dot
             val rad = adjustment.hue * (PI / 180.0)
             val px = center.x + (cos(rad) * adjustment.amount * radius).toFloat()
             val py = center.y + (sin(rad) * adjustment.amount * radius).toFloat()
-            drawCircle(
-                color = Color.White,
-                radius = 6.dp.toPx(),
-                center = Offset(px, py)
-            )
-            drawCircle(
-                color = AccentCrimson,
-                radius = 3.5.dp.toPx(),
-                center = Offset(px, py)
-            )
+            drawCircle(Color.White, radius = 6.dp.toPx(), center = Offset(px, py))
+            drawCircle(AccentCrimson, radius = 3.5.dp.toPx(), center = Offset(px, py))
         }
+    }
+}
+
+@Composable
+private fun HomeEmptyHero(onPickGallery: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(
+                Brush.radialGradient(
+                    colors = listOf(Color(0xFF2A1419), BgSurface, BgSurface),
+                    radius = 680f
+                )
+            )
+    ) {
+        // Subtle studio grid lines
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val step = 44.dp.toPx()
+            val gridColor = Color.White.copy(alpha = 0.03f)
+            var x = step
+            while (x < size.width) {
+                drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f)
+                x += step
+            }
+            var y = step
+            while (y < size.height) {
+                drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
+                y += step
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 24.dp, vertical = 28.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            // Top version chip
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.White.copy(alpha = 0.06f))
+                    .border(1.dp, BorderLine, RoundedCornerShape(50))
+                    .padding(horizontal = 12.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(AccentGreen)
+                )
+                Text(
+                    text = "v0.5 · GPU OpenGL ES 2.0 Aktif",
+                    fontSize = 11.sp,
+                    color = TextInk,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+
+            // Center hero
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(
+                    modifier = Modifier
+                        .size(86.dp)
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(BgSurfaceAlt)
+                        .border(1.dp, AccentCrimson.copy(alpha = 0.45f), RoundedCornerShape(24.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    ZxLogoMark(size = 50.dp)
+                }
+
+                Spacer(modifier = Modifier.height(18.dp))
+                Text(
+                    text = "Studio Grading di Genggaman",
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextInk,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Real-time GPU shader ala Lightroom — tanpa lag saat geser HSL, 3-Way Color Wheel, dan Sharpen.",
+                    fontSize = 12.sp,
+                    color = TextMuted,
+                    textAlign = TextAlign.Center,
+                    lineHeight = 18.sp
+                )
+
+                Spacer(modifier = Modifier.height(22.dp))
+                Button(
+                    onClick = onPickGallery,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
+                    contentPadding = PaddingValues(horizontal = 28.dp, vertical = 14.dp),
+                    modifier = Modifier.fillMaxWidth(0.86f)
+                ) {
+                    Text(
+                        text = "Pilih Foto dari Galeri",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White
+                    )
+                }
+            }
+
+            // Bottom feature strip
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FeaturePill(EditorTab.BASIC, "6 Slider Dasar", Modifier.weight(1f))
+                    FeaturePill(EditorTab.HSL, "HSL 8 Warna", Modifier.weight(1f))
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FeaturePill(EditorTab.WHEEL, "Wheel + Lum", Modifier.weight(1f))
+                    FeaturePill(EditorTab.CROP, "Rasio & EXIF", Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FeaturePill(tab: EditorTab, title: String, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(BgSurfaceAlt.copy(alpha = 0.85f))
+            .border(1.dp, BorderLine, RoundedCornerShape(10.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        TabVectorIcon(tab = tab, tint = TextInk, modifier = Modifier.size(15.dp))
+        Text(text = title, fontSize = 11.sp, color = TextInk, fontWeight = FontWeight.Medium)
     }
 }
 
@@ -719,9 +1316,11 @@ fun ZxGradeApp() {
 
     var fullBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var previewSource by remember { mutableStateOf<Bitmap?>(null) }
-    var renderedPreview by remember { mutableStateOf<Bitmap?>(null) }
+    var geomPreview by remember { mutableStateOf<Bitmap?>(null) }
+    var cpuRenderedPreview by remember { mutableStateOf<Bitmap?>(null) }
     var detectedExifRot by remember { mutableStateOf(0) }
 
+    var engine by remember { mutableStateOf(RenderEngine.GPU_GL) }
     var editState by remember { mutableStateOf(EditState()) }
     var activeTab by remember { mutableStateOf(EditorTab.BASIC) }
     var activeBasic by remember { mutableStateOf(GradeParam.EXPOSURE) }
@@ -730,13 +1329,16 @@ fun ZxGradeApp() {
     var activeWheel by remember { mutableStateOf(WheelTarget.MIDTONES) }
     var showOriginal by remember { mutableStateOf(false) }
 
-    // Export UI states
     var showExportDialog by remember { mutableStateOf(false) }
     var selectedFormat by remember { mutableStateOf(ExportFormat.JPG) }
     var selectedQuality by remember { mutableStateOf(90) }
     var isExporting by remember { mutableStateOf(false) }
     var exportStage by remember { mutableStateOf("") }
     var bannerState by remember { mutableStateOf<ExportBannerState?>(null) }
+
+    // OpenGL renderer & view reference
+    val glRenderer = remember { ZxGradeGlRenderer() }
+    var glSurfaceView by remember { mutableStateOf<GLSurfaceView?>(null) }
 
     LaunchedEffect(bannerState) {
         if (bannerState != null) {
@@ -745,13 +1347,35 @@ fun ZxGradeApp() {
         }
     }
 
-    // Re-render preview asynchronously whenever editState changes
-    LaunchedEffect(previewSource, editState) {
+    // Recompute geometry bitmap ONLY when crop/rotation parameters change
+    val geoKey = editState.geometryKey()
+    LaunchedEffect(previewSource, geoKey) {
         val src = previewSource ?: return@LaunchedEffect
         val out = withContext(Dispatchers.Default) {
-            applyFullPipeline(src, editState)
+            applyGeometry(src, editState)
         }
-        renderedPreview = out
+        geomPreview = out
+        glRenderer.setBitmap(out)
+        glSurfaceView?.requestRender()
+    }
+
+    // Update GPU shader uniforms instantly whenever editState or showOriginal changes
+    LaunchedEffect(editState, showOriginal, engine) {
+        if (engine == RenderEngine.GPU_GL) {
+            glRenderer.editState = editState
+            glRenderer.bypass = showOriginal
+            glSurfaceView?.requestRender()
+        }
+    }
+
+    // CPU fallback mode preview
+    LaunchedEffect(geomPreview, editState, engine) {
+        if (engine != RenderEngine.CPU) return@LaunchedEffect
+        val src = geomPreview ?: return@LaunchedEffect
+        val out = withContext(Dispatchers.Default) {
+            applyFullPipeline(src, editState.copy(aspectPreset = AspectPreset.ORIGINAL, baseRotationDeg = 0, fineRotationDeg = 0f))
+        }
+        cpuRenderedPreview = out
     }
 
     val picker = rememberLauncherForActivityResult(
@@ -763,12 +1387,18 @@ fun ZxGradeApp() {
                     decodeAutoOrientedBitmap(context, uri)
                 }
                 if (loaded != null) {
+                    val prev = makePreviewBitmap(loaded, 1280)
                     fullBitmap = loaded
-                    previewSource = makePreviewBitmap(loaded, 960)
-                    renderedPreview = previewSource
+                    previewSource = prev
+                    geomPreview = prev
+                    cpuRenderedPreview = prev
                     detectedExifRot = exifDeg
                     editState = EditState()
                     showOriginal = false
+                    glRenderer.setBitmap(prev)
+                    glRenderer.editState = EditState()
+                    glRenderer.bypass = false
+                    glSurfaceView?.requestRender()
                     if (exifDeg != 0) {
                         bannerState = ExportBannerState(
                             title = "Rotasi otomatis diterapkan",
@@ -781,20 +1411,14 @@ fun ZxGradeApp() {
     }
 
     val openGallery = {
-        picker.launch(
-            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-        )
+        picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(BgCanvas)
-    ) {
+    Box(modifier = Modifier.fillMaxSize().background(BgCanvas)) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = 14.dp, vertical = 12.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
             // Header
             Row(
@@ -804,88 +1428,121 @@ fun ZxGradeApp() {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("ZX", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = TextInk)
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Grade", fontSize = 18.sp, color = TextMuted)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ZxLogoMark(size = 24.dp)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("ZX", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = TextInk)
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("Grade", fontSize = 17.sp, color = TextMuted)
+                    }
                 }
 
                 if (fullBitmap != null) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // Toggle GPU/CPU badge
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (engine == RenderEngine.GPU_GL) AccentGreen.copy(alpha = 0.2f) else BgChip)
+                                .border(
+                                    1.dp,
+                                    if (engine == RenderEngine.GPU_GL) AccentGreen else BorderLine,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .clickable {
+                                    engine = if (engine == RenderEngine.GPU_GL) RenderEngine.CPU else RenderEngine.GPU_GL
+                                    bannerState = ExportBannerState(
+                                        title = if (engine == RenderEngine.GPU_GL) "Mode GPU · OpenGL ES 2.0" else "Mode CPU (Fallback)",
+                                        detail = if (engine == RenderEngine.GPU_GL) "Slider diproses real-time di shader GPU" else "Preview dihitung bertahap di CPU"
+                                    )
+                                }
+                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = engine.label,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (engine == RenderEngine.GPU_GL) AccentGreen else TextMuted
+                            )
+                        }
+
                         OutlinedButton(
                             onClick = openGallery,
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            shape = RoundedCornerShape(9.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
                         ) {
-                            Text("Ganti", fontSize = 12.sp, color = TextInk)
+                            Text("Ganti", fontSize = 11.sp, color = TextInk)
                         }
                         Button(
                             onClick = { showExportDialog = true },
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(9.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 5.dp)
                         ) {
-                            Text("Ekspor", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            Text("Ekspor", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                 }
             }
 
-            // Canvas Area
+            // Canvas / Home Area
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(16.dp))
                     .background(BgSurface)
-                    .border(1.dp, BorderLine, RoundedCornerShape(14.dp)),
+                    .border(1.dp, BorderLine, RoundedCornerShape(16.dp)),
                 contentAlignment = Alignment.Center
             ) {
-                val displayBitmap = if (showOriginal) previewSource else (renderedPreview ?: previewSource)
-                if (fullBitmap == null || displayBitmap == null) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.padding(24.dp)
-                    ) {
-                        Text(
-                            text = "Belum ada foto",
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = TextInk
+                if (fullBitmap == null) {
+                    HomeEmptyHero(onPickGallery = openGallery)
+                } else {
+                    if (engine == RenderEngine.GPU_GL) {
+                        AndroidView(
+                            factory = { ctx ->
+                                GLSurfaceView(ctx).apply {
+                                    setEGLContextClientVersion(2)
+                                    setRenderer(glRenderer)
+                                    renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
+                                    glSurfaceView = this
+                                    geomPreview?.let { glRenderer.setBitmap(it) }
+                                    requestRender()
+                                }
+                            },
+                            update = { view ->
+                                glSurfaceView = view
+                                glRenderer.editState = editState
+                                glRenderer.bypass = showOriginal
+                                view.requestRender()
+                            },
+                            modifier = Modifier.fillMaxSize()
                         )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "Pilih foto dari galeri buat edit warna, HSL, wheel, rasio & rotasi.",
-                            fontSize = 13.sp,
-                            color = TextMuted
-                        )
-                        Spacer(modifier = Modifier.height(18.dp))
-                        Button(
-                            onClick = openGallery,
-                            shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
-                            contentPadding = PaddingValues(horizontal = 22.dp, vertical = 12.dp)
-                        ) {
-                            Text("Pilih foto dari galeri", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    } else {
+                        val displayBitmap = if (showOriginal) geomPreview else (cpuRenderedPreview ?: geomPreview)
+                        if (displayBitmap != null) {
+                            Image(
+                                bitmap = displayBitmap.asImageBitmap(),
+                                contentDescription = "Pratinjau foto",
+                                modifier = Modifier.fillMaxSize().padding(8.dp),
+                                contentScale = ContentScale.Fit
+                            )
                         }
                     }
-                } else {
-                    Image(
-                        bitmap = displayBitmap.asImageBitmap(),
-                        contentDescription = "Pratinjau foto",
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(8.dp),
-                        contentScale = ContentScale.Fit
-                    )
 
-                    // Badge Before/After
+                    // Before / After badge
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .padding(12.dp)
+                            .padding(10.dp)
                             .clip(RoundedCornerShape(8.dp))
-                            .background(BgCanvas.copy(alpha = 0.78f))
+                            .background(BgCanvas.copy(alpha = 0.80f))
                             .border(1.dp, BorderLine, RoundedCornerShape(8.dp))
                             .pointerInput(Unit) {
                                 detectTapGestures(
@@ -908,33 +1565,19 @@ fun ZxGradeApp() {
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            if (fullBitmap != null) {
+                Spacer(modifier = Modifier.height(10.dp))
 
-            if (fullBitmap == null) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(BgSurface)
-                        .border(1.dp, BorderLine, RoundedCornerShape(12.dp))
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("v0.4 · HSL, Wheel, Detail & Crop", fontSize = 12.sp, color = TextMuted)
-                    Text("Menunggu foto", fontSize = 11.sp, color = TextInk)
-                }
-            } else {
-                // Control Panel
+                // Editor Panel
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(RoundedCornerShape(16.dp))
                         .background(BgSurface)
-                        .border(1.dp, BorderLine, RoundedCornerShape(14.dp))
+                        .border(1.dp, BorderLine, RoundedCornerShape(16.dp))
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
-                    // Tab bar + Reset
+                    // Icon Tab Bar + Reset
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -947,13 +1590,25 @@ fun ZxGradeApp() {
                         ) {
                             EditorTab.values().forEach { tab ->
                                 val selected = tab == activeTab
-                                Box(
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (selected) AccentCrimson else BgChip)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (selected) AccentCrimsonSoft else BgChip)
+                                        .border(
+                                            1.dp,
+                                            if (selected) AccentCrimson else BorderLine,
+                                            RoundedCornerShape(10.dp)
+                                        )
                                         .clickable { activeTab = tab }
-                                        .padding(horizontal = 11.dp, vertical = 6.dp)
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
                                 ) {
+                                    TabVectorIcon(
+                                        tab = tab,
+                                        tint = if (selected) Color.White else TextMuted,
+                                        modifier = Modifier.size(14.dp)
+                                    )
                                     Text(
                                         text = tab.label,
                                         fontSize = 11.sp,
@@ -1033,7 +1688,6 @@ fun ZxGradeApp() {
                         }
 
                         EditorTab.HSL -> {
-                            // Color dots
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1075,7 +1729,6 @@ fun ZxGradeApp() {
 
                             Spacer(modifier = Modifier.height(8.dp))
 
-                            // Channel selector (Hue / Sat / Lum)
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 HslChannel.values().forEach { ch ->
                                     val active = ch == activeHslChannel
@@ -1102,9 +1755,7 @@ fun ZxGradeApp() {
                             }
 
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 6.dp),
+                                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text("${activeHslColor.label} · ${activeHslChannel.label}", fontSize = 11.sp, color = TextInk)
@@ -1123,58 +1774,135 @@ fun ZxGradeApp() {
                         }
 
                         EditorTab.WHEEL -> {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                ColorWheelPicker(
-                                    adjustment = editState.getWheel(activeWheel),
-                                    onChange = { editState = editState.updateWheel(activeWheel, it) }
-                                )
-
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                            val currentWheel = editState.getWheel(activeWheel)
+                            Column {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    WheelTarget.values().forEach { wt ->
-                                        val selected = wt == activeWheel
-                                        val mod = editState.getWheel(wt).isModified()
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(if (selected) AccentCrimson.copy(alpha = 0.22f) else BgChip)
-                                                .border(1.dp, if (selected) AccentCrimson else BorderLine, RoundedCornerShape(8.dp))
-                                                .clickable { activeWheel = wt }
-                                                .padding(horizontal = 10.dp, vertical = 7.dp)
+                                    ColorWheelPicker(
+                                        adjustment = currentWheel,
+                                        onChange = { editState = editState.updateWheel(activeWheel, it) }
+                                    )
+
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        WheelTarget.values().forEach { wt ->
+                                            val selected = wt == activeWheel
+                                            val mod = editState.getWheel(wt).isModified()
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(if (selected) AccentCrimson.copy(alpha = 0.22f) else BgChip)
+                                                    .border(1.dp, if (selected) AccentCrimson else BorderLine, RoundedCornerShape(8.dp))
+                                                    .clickable { activeWheel = wt }
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (mod) "${wt.label} •" else wt.label,
+                                                    fontSize = 11.sp,
+                                                    color = if (selected) TextInk else TextMuted,
+                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                                )
+                                            }
+                                        }
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Text(
-                                                text = if (mod) "${wt.label} •" else wt.label,
-                                                fontSize = 11.sp,
-                                                color = if (selected) TextInk else TextMuted,
-                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
-                                            )
+                                            val pct = (currentWheel.amount * 100).roundToInt()
+                                            Text("Sat: $pct%", fontSize = 10.sp, color = TextMuted)
+                                            if (currentWheel.isModified()) {
+                                                Text(
+                                                    text = "Nolkan",
+                                                    fontSize = 10.sp,
+                                                    color = AccentCrimson,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    modifier = Modifier.clickable {
+                                                        editState = editState.updateWheel(activeWheel, WheelAdjustment())
+                                                    }
+                                                )
+                                            }
                                         }
                                     }
+                                }
 
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        val pct = (editState.getWheel(activeWheel).amount * 100).roundToInt()
-                                        Text("Intensitas: $pct%", fontSize = 11.sp, color = TextMuted)
-                                        if (pct > 0) {
-                                            Text(
-                                                text = "Nolkan",
-                                                fontSize = 11.sp,
-                                                color = AccentCrimson,
-                                                modifier = Modifier.clickable {
-                                                    editState = editState.updateWheel(activeWheel, WheelAdjustment())
-                                                }
-                                            )
+                                Spacer(modifier = Modifier.height(6.dp))
+
+                                // Per-Wheel Luminance (ala Lightroom)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("Luminance (${activeWheel.label})", fontSize = 11.sp, color = TextInk)
+                                    val lVal = currentWheel.luminance.roundToInt()
+                                    Text(if (lVal > 0) "+$lVal" else "$lVal", fontSize = 11.sp, color = TextMuted)
+                                }
+                                Slider(
+                                    value = currentWheel.luminance,
+                                    onValueChange = {
+                                        editState = editState.updateWheel(activeWheel, currentWheel.copy(luminance = it))
+                                    },
+                                    valueRange = -100f..100f,
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = TextInk,
+                                        activeTrackColor = AccentCrimson,
+                                        inactiveTrackColor = BorderLine
+                                    ),
+                                    modifier = Modifier.height(28.dp)
+                                )
+
+                                // Blending & Balance (ala Lightroom)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text("Blending", fontSize = 10.sp, color = TextMuted)
+                                            Text("${editState.wheelBlending.roundToInt()}", fontSize = 10.sp, color = TextInk)
                                         }
+                                        Slider(
+                                            value = editState.wheelBlending,
+                                            onValueChange = { editState = editState.copy(wheelBlending = it) },
+                                            valueRange = 0f..100f,
+                                            colors = SliderDefaults.colors(
+                                                thumbColor = AccentCrimson,
+                                                activeTrackColor = AccentCrimson,
+                                                inactiveTrackColor = BorderLine
+                                            ),
+                                            modifier = Modifier.height(26.dp)
+                                        )
+                                    }
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text("Balance", fontSize = 10.sp, color = TextMuted)
+                                            val bVal = editState.wheelBalance.roundToInt()
+                                            Text(if (bVal > 0) "+$bVal" else "$bVal", fontSize = 10.sp, color = TextInk)
+                                        }
+                                        Slider(
+                                            value = editState.wheelBalance,
+                                            onValueChange = { editState = editState.copy(wheelBalance = it) },
+                                            valueRange = -100f..100f,
+                                            colors = SliderDefaults.colors(
+                                                thumbColor = AccentCrimson,
+                                                activeTrackColor = AccentCrimson,
+                                                inactiveTrackColor = BorderLine
+                                            ),
+                                            modifier = Modifier.height(26.dp)
+                                        )
                                     }
                                 }
                             }
@@ -1220,7 +1948,6 @@ fun ZxGradeApp() {
                         }
 
                         EditorTab.CROP -> {
-                            // Aspect ratio presets
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1274,8 +2001,6 @@ fun ZxGradeApp() {
                             }
 
                             Spacer(modifier = Modifier.height(8.dp))
-
-                            // Rotation buttons
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1306,9 +2031,7 @@ fun ZxGradeApp() {
                             }
 
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 6.dp),
+                                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text("Putar Halus (Straighten)", fontSize = 11.sp, color = TextInk)
@@ -1324,6 +2047,61 @@ fun ZxGradeApp() {
                                     inactiveTrackColor = BorderLine
                                 )
                             )
+                        }
+
+                        EditorTab.AI -> {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(BgChip)
+                                        .border(1.dp, BorderLine, RoundedCornerShape(10.dp))
+                                        .padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("AI Bokeh (Depth Blur)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextInk)
+                                        Text("Segmentasi subjek otomatis + aperture f/1.4–f/5.6", fontSize = 10.sp, color = TextMuted)
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(AccentAmber.copy(alpha = 0.2f))
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("v0.6", fontSize = 10.sp, color = AccentAmber, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(BgChip)
+                                        .border(1.dp, BorderLine, RoundedCornerShape(10.dp))
+                                        .padding(12.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("AI Erase (Hapus Objek)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextInk)
+                                        Text("Kuas penanda objek + inpainting latar belakang", fontSize = 10.sp, color = TextMuted)
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(AccentAmber.copy(alpha = 0.2f))
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text("v0.7", fontSize = 10.sp, color = AccentAmber, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1358,7 +2136,7 @@ fun ZxGradeApp() {
                     Box(
                         modifier = Modifier
                             .size(10.dp)
-                            .clip(RoundedCornerShape(5.dp))
+                            .clip(CircleShape)
                             .background(if (banner.isError) AccentCrimson else AccentGreen)
                     )
                     Column(modifier = Modifier.weight(1f)) {
@@ -1383,12 +2161,7 @@ fun ZxGradeApp() {
                 ) {
                     Text("Ekspor Foto", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = TextInk)
                     Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Sumber: ${currentBitmap.width} × ${currentBitmap.height} px",
-                        fontSize = 12.sp,
-                        color = TextMuted
-                    )
-
+                    Text("Sumber: ${currentBitmap.width} × ${currentBitmap.height} px", fontSize = 12.sp, color = TextMuted)
                     Spacer(modifier = Modifier.height(16.dp))
 
                     Text("Format file", fontSize = 12.sp, color = TextMuted)
@@ -1417,7 +2190,6 @@ fun ZxGradeApp() {
                     }
 
                     Spacer(modifier = Modifier.height(16.dp))
-
                     Text("Kualitas kompresi", fontSize = 12.sp, color = TextMuted)
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1464,19 +2236,13 @@ fun ZxGradeApp() {
                                 isExporting = true
                                 scope.launch {
                                     exportStage = "Memotong rasio & merotasi..."
-                                    delay(160)
-                                    exportStage = "Menerapkan grading, HSL, wheel & detail..."
+                                    delay(140)
+                                    exportStage = "Menerapkan grading, HSL, wheel, blending & detail..."
                                     val result = withContext(Dispatchers.Default) {
-                                        renderAndSaveImage(
-                                            context = context,
-                                            source = currentBitmap,
-                                            state = editState,
-                                            format = selectedFormat,
-                                            quality = selectedQuality
-                                        )
+                                        renderAndSaveImage(context, currentBitmap, editState, selectedFormat, selectedQuality)
                                     }
                                     exportStage = "Menyimpan ke galeri..."
-                                    delay(150)
+                                    delay(140)
                                     isExporting = false
                                     bannerState = if (result.success) {
                                         ExportBannerState(
@@ -1484,11 +2250,7 @@ fun ZxGradeApp() {
                                             detail = "${result.fileName} (${result.outW}×${result.outH}, ${result.sizeText})"
                                         )
                                     } else {
-                                        ExportBannerState(
-                                            title = "Ekspor gagal",
-                                            detail = result.error,
-                                            isError = true
-                                        )
+                                        ExportBannerState("Ekspor gagal", result.error, isError = true)
                                     }
                                 }
                             },
@@ -1507,10 +2269,7 @@ fun ZxGradeApp() {
         if (isExporting) {
             Dialog(
                 onDismissRequest = {},
-                properties = DialogProperties(
-                    dismissOnBackPress = false,
-                    dismissOnClickOutside = false
-                )
+                properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false)
             ) {
                 Column(
                     modifier = Modifier
