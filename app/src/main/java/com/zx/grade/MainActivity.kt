@@ -2186,11 +2186,11 @@ fun ZxGradeApp() {
     var activeVaultPhoto by remember { mutableStateOf<VaultPhoto?>(null) }
     var photoToDelete by remember { mutableStateOf<VaultPhoto?>(null) }
     var activeVaultFilter by remember { mutableStateOf(VaultFilter.ALL) }
-    val presetsState = remember { mutableStateOf(listPresets(context)) }
+    val presetsState: MutableState<List<ZxPreset>> = remember { mutableStateOf(listPresets(context)) }
     var presets by presetsState
-    val showSavePresetDialogState = remember { mutableStateOf(false) }
+    val showSavePresetDialogState: MutableState<Boolean> = remember { mutableStateOf(false) }
     var showSavePresetDialog by showSavePresetDialogState
-    val presetNameInputState = remember { mutableStateOf("") }
+    val presetNameInputState: MutableState<String> = remember { mutableStateOf("") }
     var presetNameInput by presetNameInputState
     var qrPresetToShare by remember { mutableStateOf<ZxPreset?>(null) }
 
@@ -2198,22 +2198,22 @@ fun ZxGradeApp() {
     var undoBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var previewSource by remember { mutableStateOf<Bitmap?>(null) }
     var geomPreview by remember { mutableStateOf<Bitmap?>(null) }
-    val detectedExifRotState = remember { mutableStateOf(0) }
+    val detectedExifRotState: MutableState<Int> = remember { mutableStateOf(0) }
     var detectedExifRot by detectedExifRotState
 
-    val editStateState = remember { mutableStateOf(EditState()) }
+    val editStateState: MutableState<EditState> = remember { mutableStateOf(EditState()) }
     var editState by editStateState
-    val activeTabState = remember { mutableStateOf(EditorTab.BASIC) }
+    val activeTabState: MutableState<EditorTab> = remember { mutableStateOf(EditorTab.BASIC) }
     var activeTab by activeTabState
-    val activeAiToolState = remember { mutableStateOf(AiTool.BOKEH) }
+    val activeAiToolState: MutableState<AiTool> = remember { mutableStateOf(AiTool.BOKEH) }
     var activeAiTool by activeAiToolState
-    val activeBasicState = remember { mutableStateOf(GradeParam.EXPOSURE) }
+    val activeBasicState: MutableState<GradeParam> = remember { mutableStateOf(GradeParam.EXPOSURE) }
     var activeBasic by activeBasicState
-    val activeHslColorState = remember { mutableStateOf(HslColor.RED) }
+    val activeHslColorState: MutableState<HslColor> = remember { mutableStateOf(HslColor.RED) }
     var activeHslColor by activeHslColorState
-    val activeHslChannelState = remember { mutableStateOf(HslChannel.HUE) }
+    val activeHslChannelState: MutableState<HslChannel> = remember { mutableStateOf(HslChannel.HUE) }
     var activeHslChannel by activeHslChannelState
-    val activeWheelState = remember { mutableStateOf(WheelTarget.MIDTONES) }
+    val activeWheelState: MutableState<WheelTarget> = remember { mutableStateOf(WheelTarget.MIDTONES) }
     var activeWheel by activeWheelState
     var showOriginal by remember { mutableStateOf(false) }
 
@@ -2223,16 +2223,16 @@ fun ZxGradeApp() {
 
     // Erase brush state
     var eraseMaskPoints by remember { mutableStateOf<List<Pair<Offset, Float>>>(emptyList()) }
-    val brushSizeNormState = remember { mutableStateOf(0.055f) }
+    val brushSizeNormState: MutableState<Float> = remember { mutableStateOf(0.055f) }
     var brushSizeNorm by brushSizeNormState
     var activeBrushCursor by remember { mutableStateOf<Offset?>(null) }
     var canvasBoxSize by remember { mutableStateOf(IntSize(1, 1)) }
-    val isProcessingAiState = remember { mutableStateOf(false) }
+    val isProcessingAiState: MutableState<Boolean> = remember { mutableStateOf(false) }
     var isProcessingAi by isProcessingAiState
-    val aiProgressTextState = remember { mutableStateOf("Memproses...") }
+    val aiProgressTextState: MutableState<String> = remember { mutableStateOf("Memproses...") }
     var aiProgressText by aiProgressTextState
     var subjectMaskBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    val isSegmentingState = remember { mutableStateOf(false) }
+    val isSegmentingState: MutableState<Boolean> = remember { mutableStateOf(false) }
     var isSegmenting by isSegmentingState
 
     var showExportDialog by remember { mutableStateOf(false) }
@@ -4901,14 +4901,14 @@ private fun ZxManualCameraScreen(
 
 @Composable
 private fun ZxEditorTabBody(
-    presetsState: MutableState<List<GradePreset>>,
+    presetsState: MutableState<List<ZxPreset>>,
     showSavePresetDialogState: MutableState<Boolean>,
     presetNameInputState: MutableState<String>,
     detectedExifRotState: MutableState<Int>,
     editStateState: MutableState<EditState>,
     activeTabState: MutableState<EditorTab>,
     activeAiToolState: MutableState<AiTool>,
-    activeBasicState: MutableState<BasicParam>,
+    activeBasicState: MutableState<GradeParam>,
     activeHslColorState: MutableState<HslColor>,
     activeHslChannelState: MutableState<HslChannel>,
     activeWheelState: MutableState<WheelTarget>,
@@ -4919,7 +4919,7 @@ private fun ZxEditorTabBody(
     context: Context,
     scope: kotlinx.coroutines.CoroutineScope,
     activeVaultPhoto: VaultPhoto?,
-    glRenderer: ZxGlRenderer
+    glRenderer: ZxGradeGlRenderer
 ) {
     var presets by presetsState
     var showSavePresetDialog by showSavePresetDialogState
