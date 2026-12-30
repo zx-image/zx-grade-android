@@ -1075,6 +1075,7 @@ uniform float uBokehFeather;
 uniform vec2 uBokehCenter;
 uniform vec4 uSubjMask; // exp, con, sat, warm
 uniform vec4 uBgMask;   // exp, con, sat, warm
+uniform float uMaskOverlay;
 
 vec3 rgb2hsv(vec3 c) {
     vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
@@ -1134,7 +1135,7 @@ void main() {
         if (uHasSubjectMask > 0.5) {
             float mSubj = clamp(texture2D(uMaskTexture, vTexCoord).r, 0.0, 1.0);
             float mBg = 1.0 - mSubj;
-            if (dot(abs(uSubjMask), vec4(1.0)) > 0.001) {
+            if (dot(abs(uSubjMask), vec4(1.0)) > 0.001 && mSubj > 0.005) {
                 vec3 sCol = col * pow(2.0, uSubjMask.x * 1.6);
                 sCol = (sCol - 0.5) * (1.0 + uSubjMask.y * 0.75) + 0.5;
                 float sLum = dot(sCol, vec3(0.299, 0.587, 0.114));
@@ -1143,7 +1144,7 @@ void main() {
                 sCol.b -= uSubjMask.w * 0.12;
                 col = mix(col, clamp(sCol, 0.0, 1.0), mSubj);
             }
-            if (dot(abs(uBgMask), vec4(1.0)) > 0.001) {
+            if (dot(abs(uBgMask), vec4(1.0)) > 0.001 && mBg > 0.005) {
                 vec3 bCol = col * pow(2.0, uBgMask.x * 1.6);
                 bCol = (bCol - 0.5) * (1.0 + uBgMask.y * 0.75) + 0.5;
                 float bLum = dot(bCol, vec3(0.299, 0.587, 0.114));
@@ -1151,6 +1152,11 @@ void main() {
                 bCol.r += uBgMask.w * 0.12;
                 bCol.b -= uBgMask.w * 0.12;
                 col = mix(col, clamp(bCol, 0.0, 1.0), mBg);
+            }
+            if (uMaskOverlay > 0.01) {
+                float wOv = (uMaskOverlay > 1.5) ? mBg : mSubj;
+                vec3 tintCol = (uMaskOverlay > 1.5) ? vec3(0.22, 0.68, 1.0) : vec3(1.0, 0.25, 0.36);
+                col = mix(col, tintCol, clamp(wOv * 0.26, 0.0, 0.26));
             }
         }
         gl_FragColor = vec4(col, 1.0);
@@ -1270,6 +1276,7 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
 
     @Volatile var editState: EditState = EditState()
     @Volatile var bypass: Boolean = false
+    @Volatile var maskOverlayMode: Float = 0f
 
     private val quadVertices = floatArrayOf(
         -1f, -1f, 0f, 1f,
@@ -1467,6 +1474,7 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
             s.backgroundMaskEdit.saturation / 100f,
             s.backgroundMaskEdit.warmth / 100f
         )
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uMaskOverlay"), maskOverlayMode)
 
         vertexBuffer.position(0)
         GLES20.glEnableVertexAttribArray(aPositionLoc)
@@ -3345,6 +3353,36 @@ fun ZxGradeApp() {
                                     }
                                 }
                                 if (subjectMaskBitmap != null) {
+                                    var showMaskGuide by remember { mutableStateOf(false) }
+                                    DisposableEffect(activeTab, editState.maskTarget, showMaskGuide) {
+                                        glRenderer.maskOverlayMode = if (activeTab == EditorTab.MASK && showMaskGuide) {
+                                            if (editState.maskTarget == MaskTarget.BACKGROUND) 2f else 1f
+                                        } else {
+                                            0f
+                                        }
+                                        onDispose { glRenderer.maskOverlayMode = 0f }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "Panduan area ${editState.maskTarget.label}",
+                                            fontSize = 10.sp,
+                                            color = TextMuted
+                                        )
+                                        Text(
+                                            if (showMaskGuide) "Sembunyikan" else "Intip Area",
+                                            fontSize = 10.sp,
+                                            color = if (showMaskGuide) AccentCrimson else TextInk,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(if (showMaskGuide) AccentCrimsonSoft else BgChip)
+                                                .clickable { showMaskGuide = !showMaskGuide }
+                                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
                                     listOf(
                                         Triple("Cahaya", activeLayer.exposure) { v: Float -> editState = editState.updateActiveMaskEdit { it.copy(exposure = v) } },
                                         Triple("Kontras", activeLayer.contrast) { v: Float -> editState = editState.updateActiveMaskEdit { it.copy(contrast = v) } },
@@ -4602,6 +4640,38 @@ private fun ZxManualCameraScreen(
                     )
                 }
             }
+
+            // Floating Zoom Pill (standard camera app position at bottom-center of viewfinder)
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 14.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                listOf(1f, 2f, 3f, 5f).forEach { zPreset ->
+                    val active = kotlin.math.abs(zoomRatio - zPreset) < 0.15f
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (active) Color.White else Color.Transparent)
+                            .clickable { zoomRatio = zPreset }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (active) String.format(java.util.Locale.US, "%.1fx", zoomRatio) else "${zPreset.toInt()}x",
+                            fontSize = 11.sp,
+                            color = if (active) Color(0xFF0A0A0C) else Color.White,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
         }
 
         // Top Bar (Close + JPG/DNG Format Toggle)
@@ -4780,48 +4850,6 @@ private fun ZxManualCameraScreen(
                                     .padding(horizontal = 10.dp, vertical = 5.dp)
                             )
                         }
-                    }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            "ZOOM ${String.format(java.util.Locale.US, "%.1fx", zoomRatio)}",
-                            fontSize = 10.sp,
-                            color = TextMuted,
-                            modifier = Modifier.width(64.dp)
-                        )
-                        listOf(1f, 2f, 3f, 5f).forEach { zPreset ->
-                            val active = kotlin.math.abs(zoomRatio - zPreset) < 0.15f
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (active) AccentCrimson else BgChip)
-                                    .border(1.dp, if (active) AccentCrimson else BorderLine, RoundedCornerShape(6.dp))
-                                    .clickable { zoomRatio = zPreset }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    "${zPreset.toInt()}x",
-                                    fontSize = 10.sp,
-                                    color = if (active) Color(0xFF0A0A0C) else TextInk,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-                        Slider(
-                            value = zoomRatio,
-                            onValueChange = { zoomRatio = it },
-                            valueRange = 1f..5f,
-                            colors = SliderDefaults.colors(
-                                thumbColor = AccentCrimson,
-                                activeTrackColor = AccentCrimson,
-                                inactiveTrackColor = BorderLine
-                            ),
-                            modifier = Modifier.weight(1f).height(24.dp)
-                        )
                     }
                 }
             }
