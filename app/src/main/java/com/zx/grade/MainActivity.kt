@@ -2186,24 +2186,35 @@ fun ZxGradeApp() {
     var activeVaultPhoto by remember { mutableStateOf<VaultPhoto?>(null) }
     var photoToDelete by remember { mutableStateOf<VaultPhoto?>(null) }
     var activeVaultFilter by remember { mutableStateOf(VaultFilter.ALL) }
-    var presets by remember { mutableStateOf(listPresets(context)) }
-    var showSavePresetDialog by remember { mutableStateOf(false) }
-    var presetNameInput by remember { mutableStateOf("") }
+    val presetsState = remember { mutableStateOf(listPresets(context)) }
+    var presets by presetsState
+    val showSavePresetDialogState = remember { mutableStateOf(false) }
+    var showSavePresetDialog by showSavePresetDialogState
+    val presetNameInputState = remember { mutableStateOf("") }
+    var presetNameInput by presetNameInputState
     var qrPresetToShare by remember { mutableStateOf<ZxPreset?>(null) }
 
     var fullBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var undoBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var previewSource by remember { mutableStateOf<Bitmap?>(null) }
     var geomPreview by remember { mutableStateOf<Bitmap?>(null) }
-    var detectedExifRot by remember { mutableStateOf(0) }
+    val detectedExifRotState = remember { mutableStateOf(0) }
+    var detectedExifRot by detectedExifRotState
 
-    var editState by remember { mutableStateOf(EditState()) }
-    var activeTab by remember { mutableStateOf(EditorTab.BASIC) }
-    var activeAiTool by remember { mutableStateOf(AiTool.BOKEH) }
-    var activeBasic by remember { mutableStateOf(GradeParam.EXPOSURE) }
-    var activeHslColor by remember { mutableStateOf(HslColor.RED) }
-    var activeHslChannel by remember { mutableStateOf(HslChannel.HUE) }
-    var activeWheel by remember { mutableStateOf(WheelTarget.MIDTONES) }
+    val editStateState = remember { mutableStateOf(EditState()) }
+    var editState by editStateState
+    val activeTabState = remember { mutableStateOf(EditorTab.BASIC) }
+    var activeTab by activeTabState
+    val activeAiToolState = remember { mutableStateOf(AiTool.BOKEH) }
+    var activeAiTool by activeAiToolState
+    val activeBasicState = remember { mutableStateOf(GradeParam.EXPOSURE) }
+    var activeBasic by activeBasicState
+    val activeHslColorState = remember { mutableStateOf(HslColor.RED) }
+    var activeHslColor by activeHslColorState
+    val activeHslChannelState = remember { mutableStateOf(HslChannel.HUE) }
+    var activeHslChannel by activeHslChannelState
+    val activeWheelState = remember { mutableStateOf(WheelTarget.MIDTONES) }
+    var activeWheel by activeWheelState
     var showOriginal by remember { mutableStateOf(false) }
 
     // Zoom & pan state
@@ -2212,13 +2223,17 @@ fun ZxGradeApp() {
 
     // Erase brush state
     var eraseMaskPoints by remember { mutableStateOf<List<Pair<Offset, Float>>>(emptyList()) }
-    var brushSizeNorm by remember { mutableStateOf(0.055f) }
+    val brushSizeNormState = remember { mutableStateOf(0.055f) }
+    var brushSizeNorm by brushSizeNormState
     var activeBrushCursor by remember { mutableStateOf<Offset?>(null) }
     var canvasBoxSize by remember { mutableStateOf(IntSize(1, 1)) }
-    var isProcessingAi by remember { mutableStateOf(false) }
-    var aiProgressText by remember { mutableStateOf("Memproses...") }
+    val isProcessingAiState = remember { mutableStateOf(false) }
+    var isProcessingAi by isProcessingAiState
+    val aiProgressTextState = remember { mutableStateOf("Memproses...") }
+    var aiProgressText by aiProgressTextState
     var subjectMaskBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var isSegmenting by remember { mutableStateOf(false) }
+    val isSegmentingState = remember { mutableStateOf(false) }
+    var isSegmenting by isSegmentingState
 
     var showExportDialog by remember { mutableStateOf(false) }
     var selectedFormat by remember { mutableStateOf(ExportFormat.JPG) }
@@ -3011,25 +3026,27 @@ fun ZxGradeApp() {
 
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    when (activeTab) {
-                        EditorTab.BASIC -> {
-                            val currentVal = editState.getBasic(activeBasic).roundToInt()
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text(activeBasic.label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextInk)
-                                Text(if (currentVal > 0) "+$currentVal" else "$currentVal", fontSize = 12.sp, color = TextMuted)
-                            }
-                            Slider(
-                                value = editState.getBasic(activeBasic),
-                                onValueChange = { editState = editState.updateBasic(activeBasic, it) },
-                                valueRange = -100f..100f,
-                                colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine)
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                GradeParam.values().forEach { param ->
-                                    val selected = param == activeBasic
+                    ZxEditorTabBody(
+                        presetsState = presetsState,
+                        showSavePresetDialogState = showSavePresetDialogState,
+                        presetNameInputState = presetNameInputState,
+                        detectedExifRotState = detectedExifRotState,
+                        editStateState = editStateState,
+                        activeTabState = activeTabState,
+                        activeAiToolState = activeAiToolState,
+                        activeBasicState = activeBasicState,
+                        activeHslColorState = activeHslColorState,
+                        activeHslChannelState = activeHslChannelState,
+                        activeWheelState = activeWheelState,
+                        brushSizeNormState = brushSizeNormState,
+                        isProcessingAiState = isProcessingAiState,
+                        aiProgressTextState = aiProgressTextState,
+                        isSegmentingState = isSegmentingState,
+                        context = context,
+                        scope = scope,
+                        activeVaultPhoto = activeVaultPhoto,
+                        glRenderer = glRenderer
+                    )
                                     val modified = editState.getBasic(param).roundToInt() != 0
                                     FilterChip(
                                         selected = selected,
@@ -4880,4 +4897,62 @@ private fun ZxManualCameraScreen(
             }
         }
     }
+}
+
+@Composable
+private fun ZxEditorTabBody(
+    presetsState: MutableState<List<GradePreset>>,
+    showSavePresetDialogState: MutableState<Boolean>,
+    presetNameInputState: MutableState<String>,
+    detectedExifRotState: MutableState<Int>,
+    editStateState: MutableState<EditState>,
+    activeTabState: MutableState<EditorTab>,
+    activeAiToolState: MutableState<AiTool>,
+    activeBasicState: MutableState<BasicParam>,
+    activeHslColorState: MutableState<HslColor>,
+    activeHslChannelState: MutableState<HslChannel>,
+    activeWheelState: MutableState<WheelTarget>,
+    brushSizeNormState: MutableState<Float>,
+    isProcessingAiState: MutableState<Boolean>,
+    aiProgressTextState: MutableState<String>,
+    isSegmentingState: MutableState<Boolean>,
+    context: Context,
+    scope: kotlinx.coroutines.CoroutineScope,
+    activeVaultPhoto: VaultPhoto?,
+    glRenderer: ZxGlRenderer
+) {
+    var presets by presetsState
+    var showSavePresetDialog by showSavePresetDialogState
+    var presetNameInput by presetNameInputState
+    var detectedExifRot by detectedExifRotState
+    var editState by editStateState
+    var activeTab by activeTabState
+    var activeAiTool by activeAiToolState
+    var activeBasic by activeBasicState
+    var activeHslColor by activeHslColorState
+    var activeHslChannel by activeHslChannelState
+    var activeWheel by activeWheelState
+    var brushSizeNorm by brushSizeNormState
+    var isProcessingAi by isProcessingAiState
+    var aiProgressText by aiProgressTextState
+    var isSegmenting by isSegmentingState
+when (activeTab) {
+    EditorTab.BASIC -> {
+        val currentVal = editState.getBasic(activeBasic).roundToInt()
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(activeBasic.label, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextInk)
+            Text(if (currentVal > 0) "+$currentVal" else "$currentVal", fontSize = 12.sp, color = TextMuted)
+        }
+        Slider(
+            value = editState.getBasic(activeBasic),
+            onValueChange = { editState = editState.updateBasic(activeBasic, it) },
+            valueRange = -100f..100f,
+            colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine)
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            GradeParam.values().forEach { param ->
+                val selected = param == activeBasic
 }
