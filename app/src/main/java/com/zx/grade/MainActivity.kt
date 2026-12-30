@@ -304,10 +304,10 @@ private data class EditState(
     val bokehY: Float = 0.45f,      // 0..1
     val bokehMode: BokehMode = BokehMode.SUBJECT,
     val maskTarget: MaskTarget = MaskTarget.SUBJECT,
-    val maskExposure: Float = 0f,     // -100..100
-    val maskContrast: Float = 0f,     // -100..100
-    val maskSaturation: Float = 0f,   // -100..100
-    val maskWarmth: Float = 0f        // -100..100
+    val maskExposure: Float = 0f,
+    val maskContrast: Float = 0f,
+    val maskSaturation: Float = 0f,
+    val maskWarmth: Float = 0f
 ) {
     fun geometryKey(): GeometryKey = GeometryKey(aspectPreset, customW, customH, baseRotationDeg, fineRotationDeg)
 
@@ -1040,7 +1040,6 @@ uniform float uBokehStrength;
 uniform float uBokehRadius;
 uniform float uBokehFeather;
 uniform vec2 uBokehCenter;
-
 uniform float uMaskInvert;
 uniform float uMaskExposure;
 uniform float uMaskContrast;
@@ -1102,6 +1101,18 @@ void main() {
     vec3 col = baseSample.rgb;
 
     if (uBypass > 0.5) {
+        if (uHasSubjectMask > 0.5 && (abs(uMaskExposure) > 0.001 || abs(uMaskContrast) > 0.001 || abs(uMaskSaturation) > 0.001 || abs(uMaskWarmth) > 0.001)) {
+            float mVal = texture2D(uMaskTexture, vTexCoord).r;
+            float mWeight = (uMaskInvert > 0.5) ? (1.0 - mVal) : mVal;
+            vec3 mCol = col * pow(2.0, uMaskExposure * 1.6);
+            mCol = (mCol - 0.5) * (1.0 + uMaskContrast * 0.75) + 0.5;
+            float mLum = dot(mCol, vec3(0.299, 0.587, 0.114));
+            mCol = mix(vec3(mLum), mCol, 1.0 + uMaskSaturation);
+            mCol.r += uMaskWarmth * 0.12;
+            mCol.b -= uMaskWarmth * 0.12;
+            mCol = clamp(mCol, 0.0, 1.0);
+            col = mix(col, mCol, clamp(mWeight, 0.0, 1.0));
+        }
         gl_FragColor = vec4(col, 1.0);
         return;
     }
@@ -1191,22 +1202,6 @@ void main() {
     float wheelLumShift = uWheelLumShadow * wSh + uWheelLumMid * wMid + uWheelLumHigh * wHl;
 
     col = clamp(col + wheelColorShift + vec3(wheelLumShift), 0.0, 1.0);
-
-    // 8. Selective Masking Adjustments (Subjek / Latar)
-    if (uHasSubjectMask > 0.5 && (abs(uMaskExposure) > 0.001 || abs(uMaskContrast) > 0.001 || abs(uMaskSaturation) > 0.001 || abs(uMaskWarmth) > 0.001)) {
-        float mVal = texture2D(uMaskTexture, vTexCoord).r;
-        float mWeight = (uMaskInvert > 0.5) ? (1.0 - mVal) : mVal;
-        vec3 mCol = col;
-        mCol = mCol * pow(2.0, uMaskExposure * 1.6);
-        mCol = (mCol - 0.5) * (1.0 + uMaskContrast * 0.75) + 0.5;
-        float mLum = dot(mCol, vec3(0.299, 0.587, 0.114));
-        mCol = mix(vec3(mLum), mCol, 1.0 + uMaskSaturation);
-        mCol.r += uMaskWarmth * 0.12;
-        mCol.b -= uMaskWarmth * 0.12;
-        mCol = clamp(mCol, 0.0, 1.0);
-        col = mix(col, mCol, clamp(mWeight, 0.0, 1.0));
-    }
-
     gl_FragColor = vec4(col, 1.0);
 }
 """
@@ -1262,11 +1257,6 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
     private var uWheelBlendingLoc = 0; private var uWheelBalanceLoc = 0
     private var uBokehStrengthLoc = 0; private var uBokehRadiusLoc = 0
     private var uBokehFeatherLoc = 0; private var uBokehCenterLoc = 0
-    private var uMaskInvertLoc = 0
-    private var uMaskExposureLoc = 0
-    private var uMaskContrastLoc = 0
-    private var uMaskSaturationLoc = 0
-    private var uMaskWarmthLoc = 0
 
     private val hslBuffer = FloatArray(24)
 
@@ -1319,11 +1309,6 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
         uBokehRadiusLoc = GLES20.glGetUniformLocation(program, "uBokehRadius")
         uBokehFeatherLoc = GLES20.glGetUniformLocation(program, "uBokehFeather")
         uBokehCenterLoc = GLES20.glGetUniformLocation(program, "uBokehCenter")
-        uMaskInvertLoc = GLES20.glGetUniformLocation(program, "uMaskInvert")
-        uMaskExposureLoc = GLES20.glGetUniformLocation(program, "uMaskExposure")
-        uMaskContrastLoc = GLES20.glGetUniformLocation(program, "uMaskContrast")
-        uMaskSaturationLoc = GLES20.glGetUniformLocation(program, "uMaskSaturation")
-        uMaskWarmthLoc = GLES20.glGetUniformLocation(program, "uMaskWarmth")
 
         val textures = IntArray(2)
         GLES20.glGenTextures(2, textures, 0)
@@ -1389,7 +1374,7 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTextureId)
         GLES20.glUniform1i(uMaskTextureLoc, 1)
         GLES20.glUniform1f(uHasSubjectMaskLoc, if (hasSubjectMask) 1f else 0f)
-        GLES20.glUniform1f(uBokehUseSubjectLoc, if (s.bokehMode == BokehMode.SUBJECT && s.maskExposure == 0f && s.maskContrast == 0f && s.maskSaturation == 0f && s.maskWarmth == 0f) 1f else 0f)
+        GLES20.glUniform1f(uBokehUseSubjectLoc, if (s.bokehMode == BokehMode.SUBJECT) 1f else 0f)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glUniform2f(uTexelSizeLoc, 1f / texW.toFloat(), 1f / texH.toFloat())
         GLES20.glUniform1f(uBypassLoc, if (bypass) 1f else 0f)
@@ -1428,11 +1413,11 @@ private class ZxGradeGlRenderer : GLSurfaceView.Renderer {
         GLES20.glUniform1f(uBokehRadiusLoc, s.bokehRadius / 100f)
         GLES20.glUniform1f(uBokehFeatherLoc, s.bokehFeather / 100f)
         GLES20.glUniform2f(uBokehCenterLoc, s.bokehX, s.bokehY)
-        GLES20.glUniform1f(uMaskInvertLoc, if (s.maskTarget == MaskTarget.BACKGROUND) 1f else 0f)
-        GLES20.glUniform1f(uMaskExposureLoc, s.maskExposure / 100f)
-        GLES20.glUniform1f(uMaskContrastLoc, s.maskContrast / 100f)
-        GLES20.glUniform1f(uMaskSaturationLoc, s.maskSaturation / 100f)
-        GLES20.glUniform1f(uMaskWarmthLoc, s.maskWarmth / 100f)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uMaskInvert"), if (s.maskTarget == MaskTarget.BACKGROUND) 1f else 0f)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uMaskExposure"), s.maskExposure / 100f)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uMaskContrast"), s.maskContrast / 100f)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uMaskSaturation"), s.maskSaturation / 100f)
+        GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uMaskWarmth"), s.maskWarmth / 100f)
 
         vertexBuffer.position(0)
         GLES20.glEnableVertexAttribArray(aPositionLoc)
@@ -3202,12 +3187,7 @@ fun ZxGradeApp() {
                                                 .padding(vertical = 7.dp),
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            Text(
-                                                text = t.label,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = if (active) Color(0xFF0A0A0C) else TextInk
-                                            )
+                                            Text(t.label, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = if (active) Color(0xFF0A0A0C) else TextInk)
                                         }
                                     }
                                     OutlinedButton(
@@ -3220,7 +3200,7 @@ fun ZxGradeApp() {
                                                     subjectMaskBitmap = mask
                                                     glRenderer.setSubjectMaskBitmap(mask)
                                                     isSegmenting = false
-                                                    bannerState = ExportBannerState("Mask AI siap", "Geser slider untuk atur ${editState.maskTarget.label}")
+                                                    bannerState = ExportBannerState("Mask AI siap", "Atur ${editState.maskTarget.label}")
                                                 },
                                                 onError = { msg ->
                                                     isSegmenting = false
@@ -3232,98 +3212,31 @@ fun ZxGradeApp() {
                                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                         modifier = Modifier.weight(1.2f)
                                     ) {
-                                        Text(
-                                            text = if (isSegmenting) "Deteksi..." else if (subjectMaskBitmap != null) "Deteksi Ulang" else "Deteksi AI",
-                                            fontSize = 11.sp,
-                                            color = TextInk
-                                        )
+                                        Text(if (isSegmenting) "Deteksi..." else if (subjectMaskBitmap != null) "Ulang" else "Deteksi AI", fontSize = 11.sp, color = TextInk)
                                     }
                                 }
-
-                                if (subjectMaskBitmap == null) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(BgChip)
-                                            .border(1.dp, BorderLine, RoundedCornerShape(10.dp))
-                                            .padding(vertical = 14.dp, horizontal = 12.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = "Ketuk 'Deteksi AI' untuk membuat mask Subjek & Latar otomatis.",
-                                            fontSize = 11.sp,
-                                            color = TextMuted
-                                        )
-                                    }
-                                } else {
-                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                if (subjectMaskBitmap != null) {
+                                    listOf(
+                                        Triple("Cahaya", editState.maskExposure) { v: Float -> editState = editState.copy(maskExposure = v) },
+                                        Triple("Kontras", editState.maskContrast) { v: Float -> editState = editState.copy(maskContrast = v) },
+                                        Triple("Saturasi", editState.maskSaturation) { v: Float -> editState = editState.copy(maskSaturation = v) },
+                                        Triple("Warmth", editState.maskWarmth) { v: Float -> editState = editState.copy(maskWarmth = v) }
+                                    ).forEach { (lbl, valF, onChg) ->
                                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                            Text("Cahaya (${editState.maskTarget.label})", fontSize = 10.sp, color = TextMuted)
-                                            Text("${editState.maskExposure.roundToInt()}", fontSize = 10.sp, color = TextInk)
+                                            Text("$lbl (${editState.maskTarget.label})", fontSize = 10.sp, color = TextMuted)
+                                            Text("${valF.roundToInt()}", fontSize = 10.sp, color = TextInk)
                                         }
                                         Slider(
-                                            value = editState.maskExposure,
-                                            onValueChange = { editState = editState.copy(maskExposure = it) },
+                                            value = valF,
+                                            onValueChange = onChg,
                                             valueRange = -100f..100f,
                                             colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine),
                                             modifier = Modifier.height(24.dp)
                                         )
-                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                            Text("Kontras", fontSize = 10.sp, color = TextMuted)
-                                            Text("${editState.maskContrast.roundToInt()}", fontSize = 10.sp, color = TextInk)
-                                        }
-                                        Slider(
-                                            value = editState.maskContrast,
-                                            onValueChange = { editState = editState.copy(maskContrast = it) },
-                                            valueRange = -100f..100f,
-                                            colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine),
-                                            modifier = Modifier.height(24.dp)
-                                        )
-                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                            Text("Saturasi", fontSize = 10.sp, color = TextMuted)
-                                            Text("${editState.maskSaturation.roundToInt()}", fontSize = 10.sp, color = TextInk)
-                                        }
-                                        Slider(
-                                            value = editState.maskSaturation,
-                                            onValueChange = { editState = editState.copy(maskSaturation = it) },
-                                            valueRange = -100f..100f,
-                                            colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine),
-                                            modifier = Modifier.height(24.dp)
-                                        )
-                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                            Text("Suhu Warna (Warmth)", fontSize = 10.sp, color = TextMuted)
-                                            Text("${editState.maskWarmth.roundToInt()}", fontSize = 10.sp, color = TextInk)
-                                        }
-                                        Slider(
-                                            value = editState.maskWarmth,
-                                            onValueChange = { editState = editState.copy(maskWarmth = it) },
-                                            valueRange = -100f..100f,
-                                            colors = SliderDefaults.colors(thumbColor = AccentCrimson, activeTrackColor = AccentCrimson, inactiveTrackColor = BorderLine),
-                                            modifier = Modifier.height(24.dp)
-                                        )
-                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                            Text(
-                                                text = "Reset Mask",
-                                                fontSize = 10.sp,
-                                                color = TextMuted,
-                                                modifier = Modifier
-                                                    .clickable {
-                                                        editState = editState.copy(
-                                                            maskExposure = 0f,
-                                                            maskContrast = 0f,
-                                                            maskSaturation = 0f,
-                                                            maskWarmth = 0f
-                                                        )
-                                                    }
-                                                    .padding(top = 4.dp)
-                                            )
-                                        }
                                     }
                                 }
                             }
                         }
-
                         EditorTab.PRESET -> {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -3951,8 +3864,99 @@ fun ZxGradeApp() {
             }
         }
 
+        // Studio opening splash animation (single-stage seamless with Theme.ZXGrade)
         if (showSplash) {
-            ZxSplashOverlay(onFinish = { showSplash = false })
+            val reticleAlpha = remember { Animatable(0f) }
+            val logoAlpha = remember { Animatable(0f) }
+            val logoScale = remember { Animatable(0.90f) }
+            val logoOffsetY = remember { Animatable(18f) }
+            val barFraction = remember { Animatable(0f) }
+            val subAlpha = remember { Animatable(0f) }
+            val screenAlpha = remember { Animatable(1f) }
+
+            LaunchedEffect(Unit) {
+                reticleAlpha.animateTo(1f, animationSpec = tween(280, easing = FastOutSlowInEasing))
+                logoAlpha.animateTo(1f, animationSpec = tween(360, easing = FastOutSlowInEasing))
+                logoScale.animateTo(1f, animationSpec = tween(380, easing = FastOutSlowInEasing))
+                logoOffsetY.animateTo(0f, animationSpec = tween(380, easing = FastOutSlowInEasing))
+                barFraction.animateTo(1f, animationSpec = tween(320, easing = FastOutSlowInEasing))
+                subAlpha.animateTo(1f, animationSpec = tween(260, easing = FastOutSlowInEasing))
+                kotlinx.coroutines.delay(340)
+                screenAlpha.animateTo(0f, animationSpec = tween(280, easing = FastOutSlowInEasing))
+                showSplash = false
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = screenAlpha.value }
+                    .background(Color(0xFF121214)),
+                contentAlignment = Alignment.Center
+            ) {
+                // Subtle viewfinder focus reticle corners
+                Canvas(
+                    modifier = Modifier
+                        .size(220.dp)
+                        .graphicsLayer { alpha = reticleAlpha.value * 0.42f }
+                ) {
+                    val arm = 22.dp.toPx()
+                    val strokeW = 1.2.dp.toPx()
+                    val c = Color(0xFF8E8E9B)
+                    // Top-left
+                    drawLine(c, Offset(0f, 0f), Offset(arm, 0f), strokeW)
+                    drawLine(c, Offset(0f, 0f), Offset(0f, arm), strokeW)
+                    // Top-right
+                    drawLine(c, Offset(size.width, 0f), Offset(size.width - arm, 0f), strokeW)
+                    drawLine(c, Offset(size.width, 0f), Offset(size.width, arm), strokeW)
+                    // Bottom-left
+                    drawLine(c, Offset(0f, size.height), Offset(arm, size.height), strokeW)
+                    drawLine(c, Offset(0f, size.height), Offset(0f, size.height - arm), strokeW)
+                    // Bottom-right
+                    drawLine(c, Offset(size.width, size.height), Offset(size.width - arm, size.height), strokeW)
+                    drawLine(c, Offset(size.width, size.height), Offset(size.width, size.height - arm), strokeW)
+                    // Subtle center crosshair dot
+                    drawCircle(Color(0xFFB31E2D).copy(alpha = 0.65f), radius = 1.8.dp.toPx(), center = Offset(size.width / 2f, size.height / 2f + 56.dp.toPx()))
+                }
+
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.graphicsLayer {
+                        alpha = logoAlpha.value
+                        scaleX = logoScale.value
+                        scaleY = logoScale.value
+                        translationY = logoOffsetY.value
+                    }
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.zx_logo),
+                        contentDescription = "ZX Grade",
+                        modifier = Modifier.width(82.dp),
+                        contentScale = ContentScale.Fit
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Box(
+                        modifier = Modifier
+                            .width((58 * barFraction.value).dp)
+                            .height(2.dp)
+                            .background(Color(0xFFB31E2D))
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "GRADE",
+                        fontSize = 11.sp,
+                        letterSpacing = 5.sp,
+                        color = TextInk.copy(alpha = 0.9f * subAlpha.value),
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "STUDIO COLOR ENGINE",
+                        fontSize = 8.sp,
+                        letterSpacing = 2.5.sp,
+                        color = TextMuted.copy(alpha = 0.72f * subAlpha.value)
+                    )
+                }
+            }
         }
 
         // Manual Camera2 overlay (JPG & DNG directly into internal Vault!)
@@ -4065,9 +4069,7 @@ private enum class CamWbPreset(val label: String, val kelvin: Int?) {
     K6000("6000K", 6000),
     K7000("7000K", 7000)
 }
-
 private fun kelvinToRggbGains(kelvin: Int): RggbChannelVector {
-    // Smooth monotonic curve: 3000K cooler blue, 5000K neutral, 7000K warmer amber
     val t = ((kelvin.coerceIn(2500, 8500) - 5000f) / 2500f)
     val r = (1.60f + t * 0.45f).coerceIn(1.0f, 2.6f)
     val b = (1.60f - t * 0.48f).coerceIn(1.0f, 2.6f)
@@ -4646,99 +4648,6 @@ private fun ZxManualCameraScreen(
                     modifier = Modifier.align(Alignment.CenterEnd)
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun ZxSplashOverlay(onFinish: () -> Unit) {
-    val reticleAlpha = remember { Animatable(0f) }
-    val logoAlpha = remember { Animatable(0f) }
-    val logoScale = remember { Animatable(0.90f) }
-    val logoOffsetY = remember { Animatable(18f) }
-    val barFraction = remember { Animatable(0f) }
-    val subAlpha = remember { Animatable(0f) }
-    val screenAlpha = remember { Animatable(1f) }
-
-    LaunchedEffect(Unit) {
-        reticleAlpha.animateTo(1f, animationSpec = tween(280, easing = FastOutSlowInEasing))
-        logoAlpha.animateTo(1f, animationSpec = tween(360, easing = FastOutSlowInEasing))
-        logoScale.animateTo(1f, animationSpec = tween(380, easing = FastOutSlowInEasing))
-        logoOffsetY.animateTo(0f, animationSpec = tween(380, easing = FastOutSlowInEasing))
-        barFraction.animateTo(1f, animationSpec = tween(320, easing = FastOutSlowInEasing))
-        subAlpha.animateTo(1f, animationSpec = tween(260, easing = FastOutSlowInEasing))
-        kotlinx.coroutines.delay(340)
-        screenAlpha.animateTo(0f, animationSpec = tween(280, easing = FastOutSlowInEasing))
-        onFinish()
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .graphicsLayer { alpha = screenAlpha.value }
-            .background(Color(0xFF121214)),
-        contentAlignment = Alignment.Center
-    ) {
-        Canvas(
-            modifier = Modifier
-                .size(220.dp)
-                .graphicsLayer { alpha = reticleAlpha.value * 0.42f }
-        ) {
-            val arm = 22.dp.toPx()
-            val strokeW = 1.2.dp.toPx()
-            val c = Color(0xFF8E8E9B)
-            drawLine(c, Offset(0f, 0f), Offset(arm, 0f), strokeW)
-            drawLine(c, Offset(0f, 0f), Offset(0f, arm), strokeW)
-            drawLine(c, Offset(size.width, 0f), Offset(size.width - arm, 0f), strokeW)
-            drawLine(c, Offset(size.width, 0f), Offset(size.width, arm), strokeW)
-            drawLine(c, Offset(0f, size.height), Offset(arm, size.height), strokeW)
-            drawLine(c, Offset(0f, size.height), Offset(0f, size.height - arm), strokeW)
-            drawLine(c, Offset(size.width, size.height), Offset(size.width - arm, size.height), strokeW)
-            drawLine(c, Offset(size.width, size.height), Offset(size.width, size.height - arm), strokeW)
-            drawCircle(
-                Color(0xFFB31E2D).copy(alpha = 0.65f),
-                radius = 1.8.dp.toPx(),
-                center = Offset(size.width / 2f, size.height / 2f + 56.dp.toPx())
-            )
-        }
-
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.graphicsLayer {
-                alpha = logoAlpha.value
-                scaleX = logoScale.value
-                scaleY = logoScale.value
-                translationY = logoOffsetY.value
-            }
-        ) {
-            Image(
-                painter = painterResource(id = R.drawable.zx_logo),
-                contentDescription = "ZX Grade",
-                modifier = Modifier.width(82.dp),
-                contentScale = ContentScale.Fit
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            Box(
-                modifier = Modifier
-                    .width((58 * barFraction.value).dp)
-                    .height(2.dp)
-                    .background(Color(0xFFB31E2D))
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            Text(
-                text = "GRADE",
-                fontSize = 11.sp,
-                letterSpacing = 5.sp,
-                color = TextInk.copy(alpha = 0.9f * subAlpha.value),
-                fontWeight = FontWeight.Medium
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-                text = "STUDIO COLOR ENGINE",
-                fontSize = 8.sp,
-                letterSpacing = 2.5.sp,
-                color = TextMuted.copy(alpha = 0.72f * subAlpha.value)
-            )
         }
     }
 }
