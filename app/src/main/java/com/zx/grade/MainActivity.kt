@@ -13,15 +13,20 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -42,8 +47,16 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
@@ -54,6 +67,7 @@ private val BorderLine = Color(0xFF2B2B30)
 private val TextInk = Color(0xFFEDEDEF)
 private val TextMuted = Color(0xFFA1A1AA)
 private val AccentCrimson = Color(0xFF9E1C28)
+private val AccentGreen = Color(0xFF2F855A)
 
 private enum class GradeParam(val label: String) {
     EXPOSURE("Exposure"),
@@ -63,6 +77,17 @@ private enum class GradeParam(val label: String) {
     SATURATION("Saturation"),
     WARMTH("Warmth")
 }
+
+private enum class ExportFormat(val label: String, val extension: String) {
+    JPG("JPG", "jpg"),
+    JPEG("JPEG", "jpeg")
+}
+
+private data class ExportBannerState(
+    val title: String,
+    val detail: String,
+    val isError: Boolean = false
+)
 
 private data class GradeState(
     val exposure: Float = 0f,
@@ -147,11 +172,29 @@ private fun buildAndroidColorMatrix(state: GradeState): AndroidColorMatrix {
     return combined
 }
 
-private fun saveGradedBitmapToGallery(
+private fun formatFileSize(bytes: Int): String {
+    val kb = bytes / 1024.0
+    return if (kb >= 1024.0) {
+        String.format(Locale.US, "%.2f MB", kb / 1024.0)
+    } else {
+        String.format(Locale.US, "%.0f KB", kb)
+    }
+}
+
+private data class SaveResult(
+    val success: Boolean,
+    val fileName: String = "",
+    val sizeText: String = "",
+    val error: String = ""
+)
+
+private fun renderAndSaveImage(
     context: Context,
     source: Bitmap,
-    state: GradeState
-): Boolean {
+    state: GradeState,
+    format: ExportFormat,
+    quality: Int
+): SaveResult {
     return try {
         val output = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(output)
@@ -160,7 +203,13 @@ private fun saveGradedBitmapToGallery(
         }
         canvas.drawBitmap(source, 0f, 0f, paint)
 
-        val fileName = "ZXGrade_${System.currentTimeMillis()}.jpg"
+        val buffer = ByteArrayOutputStream()
+        output.compress(Bitmap.CompressFormat.JPEG, quality, buffer)
+        val bytes = buffer.toByteArray()
+        output.recycle()
+
+        val fileName = "ZXGrade_${System.currentTimeMillis()}.${format.extension}"
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
@@ -170,10 +219,10 @@ private fun saveGradedBitmapToGallery(
             }
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: return false
+                ?: return SaveResult(false, error = "Gagal membuat file di galeri")
             resolver.openOutputStream(uri)?.use { out ->
-                output.compress(Bitmap.CompressFormat.JPEG, 95, out)
-            }
+                out.write(bytes)
+            } ?: return SaveResult(false, error = "Tidak dapat menulis stream file")
             values.clear()
             values.put(MediaStore.Images.Media.IS_PENDING, 0)
             resolver.update(uri, values, null, null)
@@ -185,12 +234,17 @@ private fun saveGradedBitmapToGallery(
             if (!dir.exists()) dir.mkdirs()
             val file = File(dir, fileName)
             FileOutputStream(file).use { out ->
-                output.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                out.write(bytes)
             }
         }
-        true
-    } catch (_: Exception) {
-        false
+
+        SaveResult(
+            success = true,
+            fileName = fileName,
+            sizeText = formatFileSize(bytes.size)
+        )
+    } catch (e: Exception) {
+        SaveResult(false, error = e.message ?: "Terjadi kesalahan saat ekspor")
     }
 }
 
@@ -217,10 +271,27 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun ZxGradeApp() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     var grade by remember { mutableStateOf(GradeState()) }
     var activeParam by remember { mutableStateOf(GradeParam.EXPOSURE) }
     var showOriginal by remember { mutableStateOf(false) }
+
+    // Export UI states
+    var showExportDialog by remember { mutableStateOf(false) }
+    var selectedFormat by remember { mutableStateOf(ExportFormat.JPG) }
+    var selectedQuality by remember { mutableStateOf(90) }
+    var isExporting by remember { mutableStateOf(false) }
+    var exportStage by remember { mutableStateOf("") }
+    var bannerState by remember { mutableStateOf<ExportBannerState?>(null) }
+
+    LaunchedEffect(bannerState) {
+        if (bannerState != null) {
+            delay(3600)
+            bannerState = null
+        }
+    }
 
     val colorFilter = remember(grade, showOriginal) {
         if (showOriginal || grade.isDefault()) {
@@ -248,258 +319,496 @@ fun ZxGradeApp() {
         )
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(BgCanvas)
-            .padding(horizontal = 16.dp, vertical = 14.dp)
     ) {
-        // Header
-        Row(
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+                .fillMaxSize()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "ZX",
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextInk
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Grade",
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Normal,
-                    color = TextMuted
-                )
-            }
-
-            if (bitmap != null) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(
-                        onClick = openGallery,
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Text("Ganti", fontSize = 12.sp, color = TextInk)
-                    }
-                    Button(
-                        onClick = {
-                            val ok = saveGradedBitmapToGallery(context, bitmap!!, grade)
-                            Toast.makeText(
-                                context,
-                                if (ok) "Tersimpan di Pictures/ZXGrade" else "Gagal menyimpan foto",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                    ) {
-                        Text("Simpan", fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                    }
-                }
-            }
-        }
-
-        // Canvas Area
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(BgSurface)
-                .border(1.dp, BorderLine, RoundedCornerShape(14.dp)),
-            contentAlignment = Alignment.Center
-        ) {
-            val currentBitmap = bitmap
-            if (currentBitmap == null) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(24.dp)
-                ) {
-                    Text(
-                        text = "Belum ada foto",
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextInk
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "Pilih foto dari galeri buat mulai edit warna & bokeh.",
-                        fontSize = 13.sp,
-                        color = TextMuted
-                    )
-                    Spacer(modifier = Modifier.height(18.dp))
-                    Button(
-                        onClick = openGallery,
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
-                        contentPadding = PaddingValues(horizontal = 22.dp, vertical = 12.dp)
-                    ) {
-                        Text("Pilih foto dari galeri", fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                    }
-                }
-            } else {
-                Image(
-                    bitmap = currentBitmap.asImageBitmap(),
-                    contentDescription = "Pratinjau foto",
-                    colorFilter = colorFilter,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(8.dp),
-                    contentScale = ContentScale.Fit
-                )
-
-                // Badge Before/After
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(12.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(BgCanvas.copy(alpha = 0.78f))
-                        .border(1.dp, BorderLine, RoundedCornerShape(8.dp))
-                        .pointerInput(Unit) {
-                            detectTapGestures(
-                                onPress = {
-                                    showOriginal = true
-                                    tryAwaitRelease()
-                                    showOriginal = false
-                                }
-                            )
-                        }
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                ) {
-                    Text(
-                        text = if (showOriginal) "Asli" else "Tahan: Asli",
-                        fontSize = 11.sp,
-                        color = if (showOriginal) AccentCrimson else TextInk,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        if (bitmap == null) {
-            // Status Footer
+            // Header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(BgSurface)
-                    .border(1.dp, BorderLine, RoundedCornerShape(12.dp))
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(bottom = 12.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "v0.2 · Basic Grading siap",
-                    fontSize = 12.sp,
-                    color = TextMuted
-                )
-                Text(
-                    text = "Menunggu foto",
-                    fontSize = 11.sp,
-                    color = TextInk
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "ZX",
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextInk
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Grade",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Normal,
+                        color = TextMuted
+                    )
+                }
+
+                if (bitmap != null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = openGallery,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("Ganti", fontSize = 12.sp, color = TextInk)
+                        }
+                        Button(
+                            onClick = { showExportDialog = true },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        ) {
+                            Text("Ekspor", fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
             }
-        } else {
-            // Grading Control Panel
-            Column(
+
+            // Canvas Area
+            Box(
                 modifier = Modifier
+                    .weight(1f)
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
                     .background(BgSurface)
-                    .border(1.dp, BorderLine, RoundedCornerShape(14.dp))
-                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                    .border(1.dp, BorderLine, RoundedCornerShape(14.dp)),
+                contentAlignment = Alignment.Center
             ) {
+                val currentBitmap = bitmap
+                if (currentBitmap == null) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.padding(24.dp)
+                    ) {
+                        Text(
+                            text = "Belum ada foto",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextInk
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Pilih foto dari galeri buat mulai edit warna & ekspor presisi.",
+                            fontSize = 13.sp,
+                            color = TextMuted
+                        )
+                        Spacer(modifier = Modifier.height(18.dp))
+                        Button(
+                            onClick = openGallery,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
+                            contentPadding = PaddingValues(horizontal = 22.dp, vertical = 12.dp)
+                        ) {
+                            Text("Pilih foto dari galeri", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                } else {
+                    Image(
+                        bitmap = currentBitmap.asImageBitmap(),
+                        contentDescription = "Pratinjau foto",
+                        colorFilter = colorFilter,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(8.dp),
+                        contentScale = ContentScale.Fit
+                    )
+
+                    // Badge Before/After
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(12.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(BgCanvas.copy(alpha = 0.78f))
+                            .border(1.dp, BorderLine, RoundedCornerShape(8.dp))
+                            .pointerInput(Unit) {
+                                detectTapGestures(
+                                    onPress = {
+                                        showOriginal = true
+                                        tryAwaitRelease()
+                                        showOriginal = false
+                                    }
+                                )
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = if (showOriginal) "Asli" else "Tahan: Asli",
+                            fontSize = 11.sp,
+                            color = if (showOriginal) AccentCrimson else TextInk,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            if (bitmap == null) {
+                // Status Footer
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(BgSurface)
+                        .border(1.dp, BorderLine, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = activeParam.label,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        text = "v0.3 · Grading & Export Pro",
+                        fontSize = 12.sp,
+                        color = TextMuted
+                    )
+                    Text(
+                        text = "Menunggu foto",
+                        fontSize = 11.sp,
                         color = TextInk
                     )
+                }
+            } else {
+                // Grading Control Panel
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(BgSurface)
+                        .border(1.dp, BorderLine, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        val currentVal = grade.get(activeParam).roundToInt()
                         Text(
-                            text = if (currentVal > 0) "+$currentVal" else "$currentVal",
-                            fontSize = 12.sp,
-                            color = TextMuted
+                            text = activeParam.label,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextInk
                         )
-                        if (!grade.isDefault()) {
-                            TextButton(
-                                onClick = { grade = GradeState() },
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                modifier = Modifier.height(26.dp)
-                            ) {
-                                Text("Reset", fontSize = 11.sp, color = AccentCrimson)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            val currentVal = grade.get(activeParam).roundToInt()
+                            Text(
+                                text = if (currentVal > 0) "+$currentVal" else "$currentVal",
+                                fontSize = 12.sp,
+                                color = TextMuted
+                            )
+                            if (!grade.isDefault()) {
+                                TextButton(
+                                    onClick = { grade = GradeState() },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(26.dp)
+                                ) {
+                                    Text("Reset", fontSize = 11.sp, color = AccentCrimson)
+                                }
                             }
                         }
                     }
+
+                    Slider(
+                        value = grade.get(activeParam),
+                        onValueChange = { newValue ->
+                            grade = grade.update(activeParam, newValue)
+                        },
+                        valueRange = -100f..100f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = AccentCrimson,
+                            activeTrackColor = AccentCrimson,
+                            inactiveTrackColor = BorderLine
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        GradeParam.values().forEach { param ->
+                            val selected = param == activeParam
+                            val modified = grade.get(param).roundToInt() != 0
+                            FilterChip(
+                                selected = selected,
+                                onClick = { activeParam = param },
+                                label = {
+                                    Text(
+                                        text = if (modified) "${param.label} •" else param.label,
+                                        fontSize = 12.sp
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = BgChip,
+                                    labelColor = TextMuted,
+                                    selectedContainerColor = AccentCrimson.copy(alpha = 0.22f),
+                                    selectedLabelColor = TextInk
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = BorderLine,
+                                    selectedBorderColor = AccentCrimson
+                                )
+                            )
+                        }
+                    }
                 }
+            }
+        }
 
-                Slider(
-                    value = grade.get(activeParam),
-                    onValueChange = { newValue ->
-                        grade = grade.update(activeParam, newValue)
-                    },
-                    valueRange = -100f..100f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = AccentCrimson,
-                        activeTrackColor = AccentCrimson,
-                        inactiveTrackColor = BorderLine
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Spacer(modifier = Modifier.height(4.dp))
-
+        // Custom In-App Notification Banner (pengganti Toast Android bawaan)
+        AnimatedVisibility(
+            visible = bannerState != null,
+            enter = slideInVertically(initialOffsetY = { -it }) + fadeIn(),
+            exit = slideOutVertically(targetOffsetY = { -it }) + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            bannerState?.let { banner ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(BgSurface)
+                        .border(
+                            1.dp,
+                            if (banner.isError) AccentCrimson else AccentGreen,
+                            RoundedCornerShape(12.dp)
+                        )
+                        .clickable { bannerState = null }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    GradeParam.values().forEach { param ->
-                        val selected = param == activeParam
-                        val modified = grade.get(param).roundToInt() != 0
-                        FilterChip(
-                            selected = selected,
-                            onClick = { activeParam = param },
-                            label = {
-                                Text(
-                                    text = if (modified) "${param.label} •" else param.label,
-                                    fontSize = 12.sp
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = BgChip,
-                                labelColor = TextMuted,
-                                selectedContainerColor = AccentCrimson.copy(alpha = 0.22f),
-                                selectedLabelColor = TextInk
-                            ),
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = selected,
-                                borderColor = BorderLine,
-                                selectedBorderColor = AccentCrimson
-                            )
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(if (banner.isError) AccentCrimson else AccentGreen)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = banner.title,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextInk
+                        )
+                        Text(
+                            text = banner.detail,
+                            fontSize = 11.sp,
+                            color = TextMuted
                         )
                     }
+                }
+            }
+        }
+
+        // Export Settings Dialog
+        if (showExportDialog && bitmap != null) {
+            val currentBitmap = bitmap!!
+            Dialog(onDismissRequest = { showExportDialog = false }) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(BgSurface)
+                        .border(1.dp, BorderLine, RoundedCornerShape(16.dp))
+                        .padding(18.dp)
+                ) {
+                    Text(
+                        text = "Ekspor Foto",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextInk
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Resolusi asli: ${currentBitmap.width} × ${currentBitmap.height} px",
+                        fontSize = 12.sp,
+                        color = TextMuted
+                    )
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    Text("Format file", fontSize = 12.sp, color = TextMuted)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ExportFormat.values().forEach { fmt ->
+                            val active = fmt == selectedFormat
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (active) AccentCrimson.copy(alpha = 0.22f) else BgChip)
+                                    .border(
+                                        1.dp,
+                                        if (active) AccentCrimson else BorderLine,
+                                        RoundedCornerShape(10.dp)
+                                    )
+                                    .clickable { selectedFormat = fmt }
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = fmt.label,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (active) TextInk else TextMuted
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    Text("Kualitas kompresi", fontSize = 12.sp, color = TextMuted)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(80, 90, 100).forEach { q ->
+                            val active = q == selectedQuality
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (active) AccentCrimson.copy(alpha = 0.22f) else BgChip)
+                                    .border(
+                                        1.dp,
+                                        if (active) AccentCrimson else BorderLine,
+                                        RoundedCornerShape(10.dp)
+                                    )
+                                    .clickable { selectedQuality = q }
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "$q%",
+                                    fontSize = 13.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (active) TextInk else TextMuted
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "Lokasi: Pictures/ZXGrade",
+                        fontSize = 11.sp,
+                        color = TextMuted
+                    )
+
+                    Spacer(modifier = Modifier.height(18.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { showExportDialog = false },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Batal", fontSize = 13.sp, color = TextInk)
+                        }
+                        Button(
+                            onClick = {
+                                showExportDialog = false
+                                isExporting = true
+                                scope.launch {
+                                    exportStage = "Menerapkan color grading..."
+                                    delay(220)
+                                    exportStage = "Mengodekan ${selectedFormat.label} $selectedQuality%..."
+                                    val result = withContext(Dispatchers.Default) {
+                                        renderAndSaveImage(
+                                            context = context,
+                                            source = currentBitmap,
+                                            state = grade,
+                                            format = selectedFormat,
+                                            quality = selectedQuality
+                                        )
+                                    }
+                                    exportStage = "Menyimpan ke galeri..."
+                                    delay(200)
+                                    isExporting = false
+                                    bannerState = if (result.success) {
+                                        ExportBannerState(
+                                            title = "Ekspor selesai · ${selectedFormat.label} $selectedQuality%",
+                                            detail = "${result.fileName} (${result.sizeText}) tersimpan di Pictures/ZXGrade"
+                                        )
+                                    } else {
+                                        ExportBannerState(
+                                            title = "Ekspor gagal",
+                                            detail = result.error,
+                                            isError = true
+                                        )
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentCrimson),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Simpan", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Processing Overlay Dialog
+        if (isExporting) {
+            Dialog(
+                onDismissRequest = {},
+                properties = DialogProperties(
+                    dismissOnBackPress = false,
+                    dismissOnClickOutside = false
+                )
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(BgSurface)
+                        .border(1.dp, BorderLine, RoundedCornerShape(16.dp))
+                        .padding(horizontal = 24.dp, vertical = 22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    CircularProgressIndicator(
+                        color = AccentCrimson,
+                        trackColor = BorderLine,
+                        strokeWidth = 3.dp,
+                        modifier = Modifier.size(34.dp)
+                    )
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = "Memproses ekspor...",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextInk
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = exportStage,
+                        fontSize = 12.sp,
+                        color = TextMuted
+                    )
                 }
             }
         }
