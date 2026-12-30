@@ -1132,33 +1132,6 @@ void main() {
     vec3 col = baseSample.rgb;
 
     if (uBypass > 0.5) {
-        if (uHasSubjectMask > 0.5) {
-            float mSubj = clamp(texture2D(uMaskTexture, vTexCoord).r, 0.0, 1.0);
-            float mBg = 1.0 - mSubj;
-            if (dot(abs(uSubjMask), vec4(1.0)) > 0.001 && mSubj > 0.005) {
-                vec3 sCol = col * pow(2.0, uSubjMask.x * 1.6);
-                sCol = (sCol - 0.5) * (1.0 + uSubjMask.y * 0.75) + 0.5;
-                float sLum = dot(sCol, vec3(0.299, 0.587, 0.114));
-                sCol = mix(vec3(sLum), sCol, 1.0 + uSubjMask.z);
-                sCol.r += uSubjMask.w * 0.12;
-                sCol.b -= uSubjMask.w * 0.12;
-                col = mix(col, clamp(sCol, 0.0, 1.0), mSubj);
-            }
-            if (dot(abs(uBgMask), vec4(1.0)) > 0.001 && mBg > 0.005) {
-                vec3 bCol = col * pow(2.0, uBgMask.x * 1.6);
-                bCol = (bCol - 0.5) * (1.0 + uBgMask.y * 0.75) + 0.5;
-                float bLum = dot(bCol, vec3(0.299, 0.587, 0.114));
-                bCol = mix(vec3(bLum), bCol, 1.0 + uBgMask.z);
-                bCol.r += uBgMask.w * 0.12;
-                bCol.b -= uBgMask.w * 0.12;
-                col = mix(col, clamp(bCol, 0.0, 1.0), mBg);
-            }
-            if (uMaskOverlay > 0.01) {
-                float wOv = (uMaskOverlay > 1.5) ? mBg : mSubj;
-                vec3 tintCol = (uMaskOverlay > 1.5) ? vec3(0.22, 0.68, 1.0) : vec3(1.0, 0.25, 0.36);
-                col = mix(col, tintCol, clamp(wOv * 0.26, 0.0, 0.26));
-            }
-        }
         gl_FragColor = vec4(col, 1.0);
         return;
     }
@@ -1248,6 +1221,36 @@ void main() {
     float wheelLumShift = uWheelLumShadow * wSh + uWheelLumMid * wMid + uWheelLumHigh * wHl;
 
     col = clamp(col + wheelColorShift + vec3(wheelLumShift), 0.0, 1.0);
+
+    // 8. Real-time AI Subject / Background Mask Layers & Guide Overlay
+    if (uHasSubjectMask > 0.5) {
+        float mSubj = clamp(texture2D(uMaskTexture, vTexCoord).r, 0.0, 1.0);
+        float mBg = 1.0 - mSubj;
+        if (dot(abs(uSubjMask), vec4(1.0)) > 0.001 && mSubj > 0.005) {
+            vec3 sCol = col * pow(2.0, uSubjMask.x * 1.6);
+            sCol = (sCol - 0.5) * (1.0 + uSubjMask.y * 0.75) + 0.5;
+            float sLum = dot(sCol, vec3(0.299, 0.587, 0.114));
+            sCol = mix(vec3(sLum), sCol, 1.0 + uSubjMask.z);
+            sCol.r += uSubjMask.w * 0.12;
+            sCol.b -= uSubjMask.w * 0.12;
+            col = mix(col, clamp(sCol, 0.0, 1.0), mSubj);
+        }
+        if (dot(abs(uBgMask), vec4(1.0)) > 0.001 && mBg > 0.005) {
+            vec3 bCol = col * pow(2.0, uBgMask.x * 1.6);
+            bCol = (bCol - 0.5) * (1.0 + uBgMask.y * 0.75) + 0.5;
+            float bLum = dot(bCol, vec3(0.299, 0.587, 0.114));
+            bCol = mix(vec3(bLum), bCol, 1.0 + uBgMask.z);
+            bCol.r += uBgMask.w * 0.12;
+            bCol.b -= uBgMask.w * 0.12;
+            col = mix(col, clamp(bCol, 0.0, 1.0), mBg);
+        }
+        if (uMaskOverlay > 0.01) {
+            float wOv = (uMaskOverlay > 1.5) ? mBg : mSubj;
+            vec3 tintCol = (uMaskOverlay > 1.5) ? vec3(0.22, 0.68, 1.0) : vec3(1.0, 0.25, 0.36);
+            col = mix(col, tintCol, clamp(wOv * 0.42, 0.0, 0.42));
+        }
+    }
+
     gl_FragColor = vec4(col, 1.0);
 }
 """
@@ -3336,6 +3339,7 @@ fun ZxGradeApp() {
                                                 onSuccess = { mask ->
                                                     subjectMaskBitmap = mask
                                                     glRenderer.setSubjectMaskBitmap(mask)
+                                                    glSurfaceView?.requestRender()
                                                     isSegmenting = false
                                                     bannerState = ExportBannerState("Mask AI siap", "Layer Subjek & Latar tersimpan terpisah")
                                                 },
@@ -3383,7 +3387,14 @@ fun ZxGradeApp() {
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(6.dp))
                                                 .background(if (showMaskGuide) AccentCrimsonSoft else BgChip)
-                                                .clickable { showMaskGuide = !showMaskGuide }
+                                                .clickable {
+                                                    val next = !showMaskGuide
+                                                    showMaskGuide = next
+                                                    glRenderer.maskOverlayMode = if (activeTab == EditorTab.MASK && next) {
+                                                        if (editState.maskTarget == MaskTarget.BACKGROUND) 2f else 1f
+                                                    } else 0f
+                                                    glSurfaceView?.requestRender()
+                                                }
                                                 .padding(horizontal = 8.dp, vertical = 3.dp)
                                         )
                                     }
